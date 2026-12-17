@@ -164,6 +164,20 @@ function DeployPanel() {
   );
 }
 
+/**
+ * The House feature is the dev's alone; the rest of the site stays normal
+ * for everyone. A non-owner (or disconnected) visit to /house simply lands
+ * back on the Floor — no closed-desk page, nothing that reads as locking
+ * the site. Replace (not push) so the back button does not loop here.
+ */
+function RedirectToFloor() {
+  useEffect(() => {
+    window.history.replaceState(null, "", "/");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  }, []);
+  return null;
+}
+
 export function HousePage() {
   const account = useFloor((s) => s.account);
   const owner = useFloor((s) => s.owner);
@@ -185,7 +199,6 @@ export function HousePage() {
   const fundBank = useFloor((s) => s.fundBank);
   const withdrawBank = useFloor((s) => s.withdrawBank);
   const withdrawHouseTon = useFloor((s) => s.withdrawHouseTon);
-  const connect = useFloor((s) => s.connect);
   const [tokenInput, setTokenInput] = useState("");
   const [deadInput, setDeadInput] = useState("");
   const [walletInput, setWalletInput] = useState("");
@@ -230,28 +243,7 @@ export function HousePage() {
     }
   }
 
-  if (OWNER_ADDRESS && !isOwnerWallet) {
-    return (
-      <div>
-        <p className="eyebrow">Owner only</p>
-        <h1 className="mega-title">House desk closed</h1>
-        <p className="lede">
-          This is the owner's desk — deploying the house, funding the bank, taking money out, and
-          the house settings live here, and only the owner wallet can open it.
-          {account
-            ? ` The connected wallet (${shortAddr(account)}) is not the owner.`
-            : " Connect the owner wallet to continue."}
-        </p>
-        {!account ? (
-          <div className="mt-4">
-            <Pill className="big-cta" onClick={() => void connect()}>
-              Connect owner wallet
-            </Pill>
-          </div>
-        ) : null}
-      </div>
-    );
-  }
+  if (OWNER_ADDRESS && !isOwnerWallet) return <RedirectToFloor />;
   if (houseRead === "not-deployed" || houseRead === "unread") {
     return (
       <div className="grid gap-6">
@@ -284,15 +276,7 @@ export function HousePage() {
   if (houseRead === "reading") {
     return <p className="text-muted">Reading the owner from the house.</p>;
   }
-  if (!isOwner) {
-    return (
-      <div>
-        <p className="eyebrow">Owner only</p>
-        <h1 className="mega-title">House desk closed</h1>
-        <p className="lede">This is the owner's desk — depositing into the house, taking money out, and the house settings live here, and only the owner wallet can open it. Connect the owner wallet ({shortAddr(owner)}) to continue.</p>
-      </div>
-    );
-  }
+  if (!isOwner) return <RedirectToFloor />;
 
   return (
     <div className="grid gap-6">
