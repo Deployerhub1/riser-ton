@@ -1,16 +1,16 @@
 import type { ReactNode } from "react";
 import { Link, usePath } from "@/lib/router";
 import { useEffect, useState } from "react";
-import { EXPLORER, HOUSE_ADDRESS, NETWORK, sameAddress } from "@/lib/chain";
+import { EXPLORER, HOUSE_ADDRESS, NETWORK, OWNER_ADDRESS, sameAddress } from "@/lib/chain";
 import { useFloor } from "@/lib/floor-store";
 import { cn, shortAddr } from "@/lib/utils";
 import { keeperPresentOnPage, scanInjectedWallets } from "@/lib/wallet-detect";
 
 /**
- * Tab navigation. The House tab is the owner's desk: it shows while the
- * house is not deployed yet (so the deploy is easy to find) and whenever
- * the connected wallet is the owner. Once the house is live, players who
- * are not the owner do not see it at all.
+ * Tab navigation. The House tab is the owner's desk, always: with
+ * VITE_OWNER_ADDRESS set it shows only when the connected wallet is the
+ * owner (pre-deploy) or the on-chain owner (post-deploy). Unset (fresh
+ * install), it shows until the house is live so deploy stays findable.
  */
 const links = [
   { to: "/", label: "Floor", glyph: "♠", exact: true, hint: "" },
@@ -24,7 +24,8 @@ export function Shell({ children }: { children: ReactNode }) {
   const account = useFloor((s) => s.account);
   const owner = useFloor((s) => s.owner);
   const houseRead = useFloor((s) => s.houseRead);
-  const showHouse = houseRead !== "live" || sameAddress(account, owner);
+  const isOwnerWallet = sameAddress(account, OWNER_ADDRESS) || sameAddress(account, owner);
+  const showHouse = OWNER_ADDRESS ? isOwnerWallet : houseRead !== "live" || isOwnerWallet;
   const visibleLinks = links.filter((item) => item.to !== "/house" || showHouse);
   const notice = useFloor((s) => s.notice);
   const boot = useFloor((s) => s.boot);
@@ -128,7 +129,7 @@ export function Shell({ children }: { children: ReactNode }) {
                   </a>
                 </>
               ) : (
-                <>House not deployed yet — deploy it from the House tab</>
+                <>{showHouse ? "House not deployed yet — deploy it from the House tab" : "House not deployed yet"}</>
               )}
             </span>
           </div>

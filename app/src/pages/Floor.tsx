@@ -1,7 +1,7 @@
 import type { CSSProperties } from "react";
 import { Link } from "@/lib/router";
 import { tables, type TableId } from "@/data/tables";
-import { explorerAddressUrl, FORTUNA_ADDRESS, NETWORK } from "@/lib/chain";
+import { explorerAddressUrl, FORTUNA_ADDRESS, NETWORK, OWNER_ADDRESS, sameAddress } from "@/lib/chain";
 import { useFloor } from "@/lib/floor-store";
 import { Figure, Panel } from "@/components/ui";
 import { TableArt } from "@/components/table-art";
@@ -90,7 +90,11 @@ const META: Record<TableId, { sub: string; badge: string; chips: string[]; cta: 
 };
 
 export function Floor() {
+  const account = useFloor((s) => s.account);
+  const owner = useFloor((s) => s.owner);
   const houseRead = useFloor((s) => s.houseRead);
+  const showDeployLink =
+    !OWNER_ADDRESS || sameAddress(account, OWNER_ADDRESS) || sameAddress(account, owner);
   const bank = useFloor((s) => s.bank);
   const burned = useFloor((s) => s.burned);
   const stakerPot = useFloor((s) => s.stakerPot);
@@ -142,10 +146,16 @@ export function Floor() {
           {houseRead === "not-deployed" ? (
             <>
               {" "}
-              The house is not deployed yet, so rounds are previews for now —{" "}
-              <Link to="/house" className="text-lime underline">
-                deploy it from the House tab
-              </Link>
+              The house is not deployed yet, so rounds are previews for now
+              {showDeployLink ? (
+                <>
+                  {" "}
+                  —{" "}
+                  <Link to="/house" className="text-lime underline">
+                    deploy it from the House tab
+                  </Link>
+                </>
+              ) : null}
               .
             </>
           ) : null}

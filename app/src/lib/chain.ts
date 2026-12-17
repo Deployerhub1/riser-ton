@@ -11,6 +11,13 @@ export const NETWORK: "mainnet" | "testnet" =
 
 export const HOUSE_ADDRESS: string = (import.meta.env.VITE_HOUSE_ADDRESS ?? "").trim();
 
+/**
+ * The dev/owner wallet. When set (VITE_OWNER_ADDRESS), House and Deploy
+ * are visible only to this wallet — before deploy as well as after.
+ * Unset = fresh install: deploy stays findable until the house is live.
+ */
+export const OWNER_ADDRESS: string = (import.meta.env.VITE_OWNER_ADDRESS ?? "").trim();
+
 export const FORTUNA_MAINNET = "UQAao6PxnFWUAPfPRPbWwe6ZZxMPrBhEhp4ISmwP1rIp8OLc";
 export const FORTUNA_TESTNET = "0QAHAhzkfTlT0xW4jL2tCkaOJRBPaWvASmdv8oVNsOHnkeYT";
 export const FORTUNA_ADDRESS = NETWORK === "testnet" ? FORTUNA_TESTNET : FORTUNA_MAINNET;

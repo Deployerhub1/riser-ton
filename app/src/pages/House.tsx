@@ -7,6 +7,7 @@ import {
   explorerAddressUrl,
   HOUSE_ADDRESS,
   NETWORK,
+  OWNER_ADDRESS,
   sameAddress,
   TONCENTER_ENDPOINT,
 } from "@/lib/chain";
@@ -184,6 +185,7 @@ export function HousePage() {
   const fundBank = useFloor((s) => s.fundBank);
   const withdrawBank = useFloor((s) => s.withdrawBank);
   const withdrawHouseTon = useFloor((s) => s.withdrawHouseTon);
+  const connect = useFloor((s) => s.connect);
   const [tokenInput, setTokenInput] = useState("");
   const [deadInput, setDeadInput] = useState("");
   const [walletInput, setWalletInput] = useState("");
@@ -193,6 +195,8 @@ export function HousePage() {
   const [takeTon, setTakeTon] = useState("");
 
   const isOwner = sameAddress(account, owner);
+  // With VITE_OWNER_ADDRESS set, deploy and the desk are owner-only always.
+  const isOwnerWallet = sameAddress(account, OWNER_ADDRESS) || isOwner;
   const bankUnits = bank == null ? null : parseUnits(bank);
   const reservedUnits = reserved == null ? null : parseUnits(reserved);
   const withdrawable =
@@ -226,6 +230,28 @@ export function HousePage() {
     }
   }
 
+  if (OWNER_ADDRESS && !isOwnerWallet) {
+    return (
+      <div>
+        <p className="eyebrow">Owner only</p>
+        <h1 className="mega-title">House desk closed</h1>
+        <p className="lede">
+          This is the owner's desk — deploying the house, funding the bank, taking money out, and
+          the house settings live here, and only the owner wallet can open it.
+          {account
+            ? ` The connected wallet (${shortAddr(account)}) is not the owner.`
+            : " Connect the owner wallet to continue."}
+        </p>
+        {!account ? (
+          <div className="mt-4">
+            <Pill className="big-cta" onClick={() => void connect()}>
+              Connect owner wallet
+            </Pill>
+          </div>
+        ) : null}
+      </div>
+    );
+  }
   if (houseRead === "not-deployed" || houseRead === "unread") {
     return (
       <div className="grid gap-6">

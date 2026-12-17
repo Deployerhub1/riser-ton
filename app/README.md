@@ -39,6 +39,11 @@ in Vercel:
   empty until the house is deployed. While it is empty the site says the
   house is not deployed yet, shows no invented numbers, and every table is
   a preview round where no RISER moves.
+- `VITE_OWNER_ADDRESS` — the dev/owner wallet. When set, the House tab,
+  header button, mobile bar item, and deploy panel show only to that
+  wallet (and to the on-chain owner once deployed); everyone else sees a
+  plain owner-only notice. Leave empty on a fresh install so deploy stays
+  findable until the house is live.
 
 ## TON Connect manifest
 
