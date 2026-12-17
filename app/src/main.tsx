@@ -1,6 +1,6 @@
 import { StrictMode, useEffect } from "react";
 import { createRoot } from "react-dom/client";
-import { enableQaMode, TonConnectUIProvider, useTonConnectUI } from "@tonconnect/ui-react";
+import { TonConnectUIProvider, useTonConnectUI } from "@tonconnect/ui-react";
 import { Shell } from "@/components/shell";
 import { scanInjectedWallets } from "@/lib/wallet-detect";
 import { registerTonConnectUI, useFloor } from "@/lib/floor-store";
@@ -92,22 +92,15 @@ const keeperWallet = (appName: string, jsBridgeKey: string) => ({
 });
 
 /**
- * Two more safety nets, because the modal saying "Seems you don't have
+ * One more safety net, because the modal saying "Seems you don't have
  * installed Keeper browser extension" while Keeper sits right there in the
- * toolbar is exactly the failure Ibrahim hit:
- *
- * 1. QA mode. Since @tonconnect/sdk 3.3, an injected bridge whose key is not
- *    in the public wallets registry is ignored unless QA mode is on. Keeper
- *    builds have injected under keys the registry does not list, so turn it
- *    on before the provider mounts and any injected TON Connect bridge on
- *    the page becomes connectable. (If the browser only allows Keeper
- *    "when clicked", nothing is injected at all — the shell's status line
- *    explains that case in plain words.)
- * 2. Startup scan. Extensions inject at document start, so scan window now
- *    and register any bridge found under an unexpected key explicitly.
+ * toolbar is exactly the failure Ibrahim hit: extensions inject at document
+ * start, so scan window now and register any bridge found under an
+ * unexpected key explicitly in includeWallets. That keeps extension connect
+ * working in normal production mode — no QA mode, no warning banner. (If
+ * the browser only allows Keeper "when clicked", nothing is injected at
+ * all — the shell's status line explains that case in plain words.)
  */
-enableQaMode();
-
 const detectedAtStartup = scanInjectedWallets().filter(
   (w) => w.key !== "keeper" && w.key !== "tonkeeper",
 );

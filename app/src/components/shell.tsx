@@ -1,26 +1,30 @@
 import type { ReactNode } from "react";
 import { Link, usePath } from "@/lib/router";
 import { useEffect, useState } from "react";
-import { EXPLORER, HOUSE_ADDRESS, NETWORK, sameAddress } from "@/lib/chain";
+import { EXPLORER, HOUSE_ADDRESS, NETWORK } from "@/lib/chain";
 import { useFloor } from "@/lib/floor-store";
 import { cn, shortAddr } from "@/lib/utils";
 import { keeperPresentOnPage, scanInjectedWallets } from "@/lib/wallet-detect";
 
+/**
+ * Tab navigation. House is always here — owner or not, connected or not —
+ * because the house deploy lives on that page and nobody should have to
+ * hunt for it. The page itself explains who can do what once you land.
+ */
 const links = [
-  { to: "/", label: "Floor", glyph: "♠", exact: true },
-  { to: "/chapel", label: "Chapel", glyph: "✦", exact: false },
-  { to: "/wallet", label: "Wallet", glyph: "◆", exact: false },
+  { to: "/", label: "Floor", glyph: "♠", exact: true, hint: "" },
+  { to: "/chapel", label: "Chapel", glyph: "✦", exact: false, hint: "" },
+  { to: "/wallet", label: "Wallet", glyph: "◆", exact: false, hint: "" },
+  { to: "/house", label: "House", glyph: "⌂", exact: false, hint: "Deploy" },
 ] as const;
 
 export function Shell({ children }: { children: ReactNode }) {
   const path = usePath();
   const account = useFloor((s) => s.account);
-  const owner = useFloor((s) => s.owner);
   const notice = useFloor((s) => s.notice);
   const boot = useFloor((s) => s.boot);
   const connect = useFloor((s) => s.connect);
   const disconnect = useFloor((s) => s.disconnect);
-  const [open, setOpen] = useState(false);
   // null = still looking; otherwise the wallet names found on this page.
   const [extensions, setExtensions] = useState<string[] | null>(null);
 
@@ -42,80 +46,37 @@ export function Shell({ children }: { children: ReactNode }) {
       timers.forEach((t) => window.clearTimeout(t));
     };
   }, [account]);
-  const isOwner = sameAddress(account, owner);
-  const items = isOwner
-    ? [...links, { to: "/house" as const, label: "House", glyph: "⌂", exact: false }]
-    : [...links];
 
   useEffect(() => {
     void boot();
   }, [boot]);
 
-  useEffect(() => {
-    setOpen(false);
-  }, [path]);
-
   return (
     <div className="app-shell">
-      <aside className="rail">
-        <Link to="/" className="brand" aria-label="Covenant Floor, back to the floor">
-          <span className="brand-mark" aria-hidden="true">
-            C
-          </span>
-          <span>
-            <span className="brand-name">Covenant Floor</span>
-            <span className="brand-sub">
-              RISER · <b>TON</b>
-            </span>
-          </span>
-        </Link>
-        <p className="nav-label">The house</p>
-        <nav aria-label="Main">
-          {items.map((item, i) => (
-            <NavLink key={item.to} {...item} index={i + 1} path={path} />
-          ))}
-        </nav>
-        <p className="rail-foot">
-          {HOUSE_ADDRESS ? (
-            <>
-              House{" "}
-              <a href={`${EXPLORER}/${HOUSE_ADDRESS}`} target="_blank" rel="noreferrer">
-                {shortAddr(HOUSE_ADDRESS)}
-              </a>
-            </>
-          ) : (
-            <>House not deployed yet</>
-          )}
-          <br />
-          Loss split <span className="split">70 / 15 / 10 / 5</span>
-          <br />
-          TON is gas. Value is RISER.
-          <br />
-          TON {NETWORK}
-        </p>
-      </aside>
-
-      <div className="column">
-        <header className="topbar">
-          <button
-            type="button"
-            className="menu-btn"
-            onClick={() => setOpen((v) => !v)}
-            aria-expanded={open}
-          >
-            {open ? "Close" : "Menu"}
-          </button>
-          <Link to="/" className="brand-mini" aria-label="Covenant Floor, back to the floor">
+      <header className="site-head">
+        <div className="head-inner">
+          <Link to="/" className="brand" aria-label="Covenant Floor, back to the floor">
             <span className="brand-mark" aria-hidden="true">
               C
             </span>
-            <span className="brand-mini-name">Covenant</span>
+            <span>
+              <span className="brand-name">
+                Covenant <b>Floor</b>
+              </span>
+              <span className="brand-sub">
+                RISER · <b>TON</b> · casino
+              </span>
+            </span>
           </Link>
-          <span className="net-chip" aria-label={`TON ${NETWORK}`}>
-            <span className="dot" aria-hidden="true" />
-            TON {NETWORK}
-          </span>
-          <div className="ml-auto">
+
+          <div className="head-actions">
+            <span className="net-chip" aria-label={`TON ${NETWORK}`}>
+              <span className="dot" aria-hidden="true" />
+              TON {NETWORK}
+            </span>
+            <Link to="/house" className="head-house" aria-label="House page — deploy the house">
+              ⌂ House · Deploy
+            </Link>
             {account ? (
               <span className="wallet-chip">
                 <span className="dot" aria-hidden="true" />
@@ -125,19 +86,49 @@ export function Shell({ children }: { children: ReactNode }) {
                 </button>
               </span>
             ) : (
-              <button type="button" className="pill" onClick={() => void connect()}>
+              <button type="button" className="pill connect-pill" onClick={() => void connect()}>
                 Connect wallet
               </button>
             )}
           </div>
-        </header>
-
-        <div className={cn("drawer", open && "is-open")}>
-          {items.map((item, i) => (
-            <NavLink key={item.to} {...item} index={i + 1} path={path} />
-          ))}
         </div>
 
+        <nav className="tab-nav" aria-label="Main">
+          <div className="tab-nav-inner">
+            {links.map((item) => {
+              const on = active(path, item.to, item.exact);
+              return (
+                <Link
+                  key={item.to}
+                  to={item.to}
+                  className={cn("tab-link", on && "is-active")}
+                  aria-current={on ? "page" : undefined}
+                >
+                  <span className="glyph" aria-hidden="true">
+                    {item.glyph}
+                  </span>
+                  {item.label}
+                  {item.hint ? <span className="tab-hint">{item.hint}</span> : null}
+                </Link>
+              );
+            })}
+            <span className="tab-nav-note">
+              {HOUSE_ADDRESS ? (
+                <>
+                  House{" "}
+                  <a href={`${EXPLORER}/${HOUSE_ADDRESS}`} target="_blank" rel="noreferrer">
+                    {shortAddr(HOUSE_ADDRESS)}
+                  </a>
+                </>
+              ) : (
+                <>House not deployed yet — deploy it from the House tab</>
+              )}
+            </span>
+          </div>
+        </nav>
+      </header>
+
+      <div className="column">
         {!account && extensions !== null ? (
           <p className={cn("notice", extensions.length > 0 ? "ok" : "info")} role="status">
             {extensions.length > 0
@@ -157,9 +148,7 @@ export function Shell({ children }: { children: ReactNode }) {
         <footer className="site-foot">
           <div className="foot-inner">
             <span className="foot-brand">Covenant Floor</span>
-            <span>
-              Twelve tables on TON. Randomness by Fortuna, the threshold-BLS VRF.
-            </span>
+            <span>Twelve tables on TON. Randomness by Fortuna, the threshold-BLS VRF.</span>
             <span>
               Loss split <span className="gold">70 / 15 / 10 / 5</span> — bank, burn, stakers,
               buyback.
@@ -177,7 +166,7 @@ export function Shell({ children }: { children: ReactNode }) {
       </div>
 
       <nav className="bottom-nav" aria-label="Main">
-        {items.map((item) => {
+        {links.map((item) => {
           const on = active(path, item.to, item.exact);
           return (
             <Link
@@ -190,6 +179,7 @@ export function Shell({ children }: { children: ReactNode }) {
                 {item.glyph}
               </span>
               {item.label}
+              {item.hint ? <span className="bottom-hint">{item.hint}</span> : null}
             </Link>
           );
         })}
@@ -198,34 +188,9 @@ export function Shell({ children }: { children: ReactNode }) {
   );
 }
 
-function NavLink({
-  to,
-  label,
-  glyph,
-  exact,
-  path,
-  index,
-}: {
-  to: "/" | "/chapel" | "/wallet" | "/house";
-  label: string;
-  glyph: string;
-  exact: boolean;
-  path: string;
-  index: number;
-}) {
-  const on = active(path, to, exact);
-  return (
-    <Link to={to} className={cn("nav-row", on && "is-active")} aria-current={on ? "page" : undefined}>
-      <span className="glyph" aria-hidden="true">
-        {glyph}
-      </span>
-      {label}
-      <span className="idx">{String(index).padStart(2, "0")}</span>
-    </Link>
-  );
-}
-
 function active(path: string, to: string, exact: boolean) {
   if (exact) return path === to;
+  // A table page still belongs to the Floor tab.
+  if (to === "/" && path.startsWith("/table/")) return true;
   return path === to || path.startsWith(`${to}/`);
 }

@@ -2,6 +2,9 @@ import { Link } from "@/lib/router";
 import { Board } from "@/components/boards";
 import { tableById } from "@/data/tables";
 
+/** Tables that settle on TON through Fortuna once the house and token are live. */
+const ON_TON = new Set(["roulette", "dice", "slots", "plinko", "keno", "baccarat", "hilo"]);
+
 export function TablePage({ id }: { id: string }) {
   const table = tableById(id);
 
@@ -9,36 +12,40 @@ export function TablePage({ id }: { id: string }) {
     return (
       <div>
         <p className="eyebrow">Covenant Floor</p>
-        <h1 className="page-title">No such table</h1>
+        <h1 className="mega-title">No such table</h1>
         <p className="lede">That table is not on this floor. The twelve that are, are one tap away.</p>
-        <Link to="/" className="pill mt-6">
+        <Link to="/" className="pill mt-6 big-cta">
           Back to the floor
         </Link>
       </div>
     );
   }
 
+  const onTon = ON_TON.has(table.id);
+
   return (
     <div className="grid gap-6">
-      <div className="table-head">
-        <div className="table-head-main">
-          <Link to="/" className="back-link">
-            ← The floor
-          </Link>
-          <h1 className="page-title">{table.name}</h1>
-          <p className="lede">{table.line}</p>
-          <div className="hero-chips" style={{ marginTop: 18 }}>
-            <span className="chip gold">
-              {table.min} – {table.max} RISER
-            </span>
-            <span className="chip">Wagers from your vault</span>
-            <span className="chip">Wins return to your vault</span>
-          </div>
+      <section className="masthead table-masthead">
+        <Link to="/" className="back-link">
+          ← The floor
+        </Link>
+        <div className="masthead-row">
+          <h1 className="mega-title">{table.name}</h1>
+          <p className="masthead-note">{table.line}</p>
         </div>
-        <div className="table-orb" aria-hidden="true">
-          {table.mark}
+        <div className="status-chips" aria-label="Table status">
+          <span className={onTon ? "status-chip live" : "status-chip gold"}>
+            <span className="dot" aria-hidden="true" />
+            {onTon ? "Settles on TON · Fortuna VRF" : "On this device for now — preview round"}
+          </span>
+          <span className="status-chip gold">
+            {table.min} – {table.max} RISER
+          </span>
+          <span className="status-chip">Wagers from your vault</span>
+          <span className="status-chip">Wins return to your vault</span>
+          <span className="status-chip">Loss split 70 / 15 / 10 / 5</span>
         </div>
-      </div>
+      </section>
       <Board table={table} />
     </div>
   );

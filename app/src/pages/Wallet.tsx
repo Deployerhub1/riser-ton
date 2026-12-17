@@ -40,20 +40,36 @@ export function WalletPage() {
 
   return (
     <div className="grid gap-7">
-      <div>
-        <p className="eyebrow">Your seat</p>
-        <h1 className="page-title">Wallet</h1>
-        <p className="lede">
+      <section className="masthead">
+        <div className="masthead-row">
+          <h1 className="mega-title">
+            Your <span className="mega-gold">Wallet</span>
+          </h1>
+          <p className="masthead-note">Your seat</p>
+        </div>
+        <div className="status-chips" aria-label="Wallet status">
+          <span className="status-chip live">
+            <span className="dot" aria-hidden="true" />
+            {account ? "Wallet connected" : "No wallet connected"}
+          </span>
+          <span className="status-chip gold">
+            ◆ Vault {account ? `${vault ?? "reading"} RISER` : "connect to read"}
+          </span>
+          <span className="status-chip">✦ Faith {faith}</span>
+          <span className="status-chip">Locks weigh 1.0 · 1.5 · 2.0</span>
+          <span className="status-chip gold">No APY — weight only</span>
+        </div>
+        <p className="lede masthead-lede">
           Vault RISER is what the tables spend. Locks and pilgrimage sit on this seat. Faith is recorded
           when a pilgrimage starts. Spending it enters the lottery and does not fill the pot.
         </p>
-      </div>
+      </section>
 
       {!account ? (
         <Panel>
           <p>No account. Connect opens the picker. Disconnect forgets it.</p>
-          <Pill className="mt-4" onClick={() => void connect()}>
-            Connect
+          <Pill className="mt-4 big-cta" onClick={() => void connect()}>
+            Connect wallet
           </Pill>
         </Panel>
       ) : (
@@ -96,7 +112,7 @@ export function WalletPage() {
 
       <Panel>
         <p className="eyebrow">Stakes</p>
-        <h2 className="mt-1 text-xl font-extrabold">Locks</h2>
+        <h2 className="panel-title">Covenant locks</h2>
         <p className="mt-2 text-sm text-muted">7, 30, and 90 days weigh 1.0, 1.5, and 2.0. One wallet may hold all three. The 10% staker share is divided by weight. There is no APY.</p>
         <TermRow current={lockTerm} onPick={setLockTerm} kind="stake" />
         <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
@@ -119,7 +135,7 @@ export function WalletPage() {
 
       <Panel>
         <p className="eyebrow">Faith</p>
-        <h2 className="mt-1 text-xl font-extrabold">Pilgrimage</h2>
+        <h2 className="panel-title">Pilgrimage</h2>
         <p className="mt-2 text-sm text-muted">Minimum 1,000,000 RISER. A 7, 30, or 90 day lock records 20, 60, or 150 faith scrolls per million RISER when it starts. The RISER stays locked until the term ends.</p>
         <TermRow current={pilgrimTerm} onPick={setPilgrimTerm} kind="pilgrimage" />
         <p className="mono mt-3 text-xs text-lime">
@@ -164,12 +180,35 @@ export function WalletPage() {
 }
 
 function TermRow({ current, onPick, kind }: { current: Term; onPick: (term: Term) => void; kind: "stake" | "pilgrimage" }) {
-  const hint = kind === "stake" ? { 7: "1.0", 30: "1.5", 90: "2.0" } : { 7: "20 faith", 30: "60 faith", 90: "150 faith" };
+  const tiers =
+    kind === "stake"
+      ? [
+          { term: 7 as Term, name: "Seat", glyph: "♠", big: "1.0×", small: "weight" },
+          { term: 30 as Term, name: "Table", glyph: "✦", big: "1.5×", small: "weight" },
+          { term: 90 as Term, name: "House", glyph: "⌂", big: "2.0×", small: "weight" },
+        ]
+      : [
+          { term: 7 as Term, name: "Pilgrim", glyph: "♠", big: "20", small: "faith / million" },
+          { term: 30 as Term, name: "Devout", glyph: "✦", big: "60", small: "faith / million" },
+          { term: 90 as Term, name: "Elder", glyph: "◆", big: "150", small: "faith / million" },
+        ];
   return (
-    <div className="mt-4 grid grid-cols-3 gap-2">
-      {TERMS.map((term) => (
-        <button key={term} type="button" className={current === term ? "pick is-on" : "pick"} onClick={() => onPick(term)}>
-          {term}d · {hint[term]}
+    <div className="term-tiers" role="group" aria-label={kind === "stake" ? "Lock term" : "Pilgrimage term"}>
+      {tiers.map((tier) => (
+        <button
+          key={tier.term}
+          type="button"
+          className={current === tier.term ? "term-tier is-on" : "term-tier"}
+          aria-pressed={current === tier.term}
+          onClick={() => onPick(tier.term)}
+        >
+          <span className="tier-glyph" aria-hidden="true">
+            {tier.glyph}
+          </span>
+          <span className="term-tier-name">{tier.name}</span>
+          <span className="term-tier-days">{tier.term} days</span>
+          <span className="term-tier-big">{tier.big}</span>
+          <span className="term-tier-small">{tier.small}</span>
         </button>
       ))}
     </div>

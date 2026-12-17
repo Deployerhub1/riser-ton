@@ -86,8 +86,20 @@ function DeployPanel() {
   }
 
   return (
-    <Panel>
-      <h2 className="text-base font-bold">Deploy the house on {NETWORK}</h2>
+    <Panel className="deploy-panel">
+      <p className="eyebrow">Owner deploy · one tap</p>
+      <h2 className="panel-title">Deploy the house on {NETWORK}</h2>
+      <ol className="deploy-steps">
+        <li>
+          <b>1</b> Connect the owner wallet
+        </li>
+        <li>
+          <b>2</b> Tap Deploy house below
+        </li>
+        <li>
+          <b>3</b> Approve in your wallet — 0.5 {NETWORK} TON
+        </li>
+      </ol>
       <p className="mt-2 text-xs text-muted">
         Connect the wallet that will own the house, on {NETWORK}, with at least 0.6 testnet TON.
         The deploy itself carries 0.5 TON into the house. Your wallet signs it here; no keys are
@@ -95,7 +107,7 @@ function DeployPanel() {
       </p>
       {!account ? (
         <div className="mt-4">
-          <Pill onClick={() => void connect()}>Connect owner wallet</Pill>
+          <Pill className="big-cta" onClick={() => void connect()}>Connect owner wallet</Pill>
         </div>
       ) : (
         <div className="mt-4 grid gap-3">
@@ -137,6 +149,7 @@ function DeployPanel() {
           ) : null}
           <div>
             <Pill
+              className="big-cta deploy-cta"
               disabled={busy || wrongNetwork || lowBalance || houseState === "live" || !deploy}
               onClick={() => void deployHouse()}
             >
@@ -199,15 +212,28 @@ export function HousePage() {
   if (houseRead === "not-deployed" || houseRead === "unread") {
     return (
       <div className="grid gap-6">
-        <div>
-          <p className="eyebrow">Owner only</p>
-          <h1 className="page-title">House not deployed yet</h1>
-          <p className="lede">
+        <section className="masthead">
+          <div className="masthead-row">
+            <h1 className="mega-title">
+              House <span className="mega-gold">Deploy</span>
+            </h1>
+            <p className="masthead-note">Not deployed yet</p>
+          </div>
+          <div className="status-chips" aria-label="House status">
+            <span className="status-chip gold">
+              <span className="dot" aria-hidden="true" />
+              House not deployed on {NETWORK} yet
+            </span>
+            <span className="status-chip">Deploy carries 0.5 TON</span>
+            <span className="status-chip">Keep 0.6 TON for deploy + gas</span>
+            <span className="status-chip gold">✦ Fortuna VRF pinned in</span>
+          </div>
+          <p className="lede masthead-lede">
             The house contract is not answering on {NETWORK} yet, so there is no desk to open.
             Deploy it below with the owner wallet. Once it is live and this site points at it,
             this page becomes the house desk.
           </p>
-        </div>
+        </section>
         <DeployPanel />
       </div>
     );
@@ -219,7 +245,7 @@ export function HousePage() {
     return (
       <div>
         <p className="eyebrow">Owner only</p>
-        <h1 className="page-title">House desk closed</h1>
+        <h1 className="mega-title">House desk closed</h1>
         <p className="lede">This page opens only when the owner wallet is connected. The owner is {shortAddr(owner)}.</p>
       </div>
     );
@@ -229,7 +255,9 @@ export function HousePage() {
     <div className="grid gap-6">
       <div>
         <p className="eyebrow">Owner</p>
-        <h1 className="page-title">House</h1>
+        <h1 className="mega-title">
+          The <span className="mega-gold">House</span>
+        </h1>
         <p className="lede">One owner. That address funds the bank. There is no second signer.</p>
       </div>
       <Panel>
@@ -260,7 +288,7 @@ export function HousePage() {
       </Panel>
 
       <Panel>
-        <h2 className="text-base font-bold">RISER address</h2>
+        <h2 className="panel-title">RISER address</h2>
         <p className="mt-2 text-xs text-muted">
           {tokenSet ? `Already set to ${token}. It cannot be replaced.` : "Paste the Jetton token address. This can be set once."}
         </p>
@@ -282,7 +310,7 @@ export function HousePage() {
       </Panel>
 
       <Panel>
-        <h2 className="text-base font-bold">House jetton wallet</h2>
+        <h2 className="panel-title">House jetton wallet</h2>
         <p className="mt-2 text-xs text-muted">
           {walletSet
             ? `Already set to ${houseJettonWallet}. It cannot be replaced.`
@@ -310,7 +338,7 @@ export function HousePage() {
       </Panel>
 
       <Panel>
-        <h2 className="text-base font-bold">Dead wallet</h2>
+        <h2 className="panel-title">Dead wallet</h2>
         <p className="mt-2 text-xs text-muted">Set once. 15% of a net loss is sent here.</p>
         <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
           <label className="grid flex-1 gap-1">
@@ -324,7 +352,7 @@ export function HousePage() {
       </Panel>
 
       <Panel>
-        <h2 className="text-base font-bold">Fund the bank</h2>
+        <h2 className="panel-title">Fund the bank</h2>
         <p className="mt-2 text-xs text-muted">Wins are paid from this balance. Funding sends RISER from your wallet to the house and needs the token set first. It carries 0.15 TON for gas.</p>
         <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
           <label className="grid flex-1 gap-1">
