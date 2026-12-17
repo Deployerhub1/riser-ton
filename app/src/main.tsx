@@ -66,25 +66,23 @@ function Page() {
  * sees it and connects through the extension. Every other wallet from the
  * registry stays available untouched.
  */
+/**
+ * Injectable-only entry: no bridgeUrl/universalLink/deepLink, so the SDK
+ * talks to the extension over its JS bridge (window.<key>.tonconnect) and
+ * never tries the HTTP/SSE bridge for it. The registry's own Keeper entry
+ * stays untouched for the mobile QR / universal-link flow — our entries
+ * therefore carry an "extension" name suffix, because @tonconnect/ui
+ * merges includeWallets into the registry list BY NAME and a plain
+ * "Keeper" entry would replace the registry one (and its QR bridge).
+ */
 const keeperWallet = (appName: string, jsBridgeKey: string) => ({
-  name: "Keeper",
+  name: "Keeper extension",
   appName,
   imageUrl: "https://config.ton.org/assets/tonkeeper.png",
   tondns: "tonkeeper.ton",
   aboutUrl: "https://tonkeeper.com",
-  universalLink: "https://app.tonkeeper.com/ton-connect",
-  deepLink: "tonkeeper-tc://",
-  bridgeUrl: "https://bridge.tonapi.io/bridge",
   jsBridgeKey,
-  platforms: ["ios", "android", "chrome", "firefox", "macos", "windows", "linux"] as (
-    | "ios"
-    | "android"
-    | "chrome"
-    | "firefox"
-    | "macos"
-    | "windows"
-    | "linux"
-  )[],
+  platforms: ["chrome", "firefox"] as ("chrome" | "firefox")[],
   features: [
     { name: "SendTransaction" as const, maxMessages: 255, extraCurrencySupported: true },
     { name: "SignData" as const, types: ["text", "binary", "cell"] as ("text" | "binary" | "cell")[] },
@@ -127,8 +125,8 @@ function buildWalletsListConfiguration(detected: { key: string; name: string }[]
   return {
     includeWallets: detected.map((w) => {
       // Unique names, or @tonconnect/ui's by-name merge drops entries.
-      let name = w.name;
-      for (let n = 2; usedNames.has(name.toLowerCase()); n += 1) name = `${w.name} (${n})`;
+      let name = `${w.name} extension`;
+      for (let n = 2; usedNames.has(name.toLowerCase()); n += 1) name = `${w.name} extension (${n})`;
       usedNames.add(name.toLowerCase());
       return { ...keeperWallet(w.key, w.key), name };
     }),

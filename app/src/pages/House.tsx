@@ -152,6 +152,9 @@ function DeployPanel() {
       </ol>
       <p className="mt-2 text-xs text-muted">
         Connect the wallet that will own the house, on {NETWORK}, with at least 0.6 testnet TON.
+        If Keeper's confirmation preview ever hangs on loading, disconnect and reconnect by phone
+        QR instead (Connect wallet → Keeper → Mobile, scan with Keeper on your phone) — same
+        wallet, and signing works there.
         The deploy itself carries 0.5 TON into the house. Your wallet signs it here; no keys are
         shared with this site.
       </p>
