@@ -3,7 +3,9 @@
  *
  * A TON Connect extension announces itself by injecting a bridge object at
  * `window.<key>.tonconnect` (with a `connect` function). The key differs by
- * wallet and build — Keeper has used both `keeper` and `tonkeeper`. If the
+ * wallet and build — Keeper has used both `keeper` and `tonkeeper`, My
+ * Wallet injects `mytonwallet`, OKX `okxTonWallet`, HOT `hotWallet` and
+ * Telegram `telegram`. If the
  * browser is set to only allow the extension "when clicked", nothing is
  * injected at all, which is why the connect popup then claims the extension
  * is not installed. Scanning for the bridge lets the site say plainly which
@@ -18,15 +20,34 @@ export interface DetectedWallet {
   name: string;
 }
 
+/**
+ * Known injected window keys, spelled exactly as the extensions inject them
+ * (camelCase included — `okxTonWallet` and `hotWallet` are not lowercase).
+ * The scan checks every key here explicitly, so a wallet is found even when
+ * its key contains none of "keeper"/"ton"/"wallet" (Telegram), and the
+ * friendly name is the wallet's canonical display name.
+ */
 const FRIENDLY_NAMES: Record<string, string> = {
   keeper: "Keeper",
   tonkeeper: "Keeper",
-  mytonwallet: "MyTonWallet",
+  mytonwallet: "My Wallet",
+  okxTonWallet: "OKX Wallet",
+  hotWallet: "HOT",
+  telegram: "Telegram",
   tonwallet: "TON Wallet",
   openmask: "OpenMask",
   tonhub: "Tonhub",
   wallet: "Wallet",
 };
+
+function friendlyName(key: string): string | undefined {
+  if (FRIENDLY_NAMES[key]) return FRIENDLY_NAMES[key];
+  const lower = key.toLowerCase();
+  for (const [known, name] of Object.entries(FRIENDLY_NAMES)) {
+    if (known.toLowerCase() === lower) return name;
+  }
+  return undefined;
+}
 
 function hasTonConnectBridge(value: unknown): boolean {
   if (!value || typeof value !== "object") return false;
@@ -39,7 +60,7 @@ function bridgeWalletName(key: string, value: unknown): string {
   const info = (value as { tonconnect?: { walletInfo?: { name?: unknown } } }).tonconnect
     ?.walletInfo;
   if (info && typeof info.name === "string" && info.name.trim()) return info.name.trim();
-  return FRIENDLY_NAMES[key.toLowerCase()] ?? key;
+  return friendlyName(key) ?? key;
 }
 
 /** Scan the page for injected TON Connect bridges. Safe to call repeatedly. */

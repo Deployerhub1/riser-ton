@@ -16,7 +16,7 @@ import { formatUnits, jettonWalletOf, parseUnits, useFloor } from "@/lib/floor-s
 import { shortAddr } from "@/lib/utils";
 
 /**
- * One-tap house deploy for the owner. Tonkeeper alone cannot attach a
+ * One-tap house deploy for the owner. A wallet alone cannot attach a
  * contract to a transfer, so this page builds the exact deploy package
  * for the connected wallet and asks the wallet to sign it. The connected
  * wallet becomes the house owner, so connect the wallet you mean to own
@@ -82,14 +82,14 @@ function DeployPanel() {
   async function activateWallet() {
     if (!account || activating) return;
     setActivating(true);
-    setNote("Asking your wallet to send 0.01 TON to itself. Approve it in Keeper — this switches your wallet on.");
+    setNote("Asking your wallet to send 0.01 TON to itself. Approve it in your wallet — this switches your wallet on.");
     try {
       const self = Address.parse(account).toString({
         bounceable: false,
         testOnly: NETWORK === "testnet",
       });
       await tonConnectUI.sendTransaction({
-        validUntil: Math.floor(Date.now() / 1000) + 600,
+        validUntil: Math.floor(Date.now() / 1000) + 300,
         network: wantChain,
         from: wallet?.account.address,
         messages: [{ address: self, amount: "10000000" }],
@@ -112,7 +112,7 @@ function DeployPanel() {
     setNote("Asking your wallet to sign the deploy. Check the amount and address there, then approve.");
     try {
       await tonConnectUI.sendTransaction({
-        validUntil: Math.floor(Date.now() / 1000) + 600,
+        validUntil: Math.floor(Date.now() / 1000) + 300,
         network: wantChain,
         from: wallet?.account.address,
         messages: [
@@ -152,11 +152,42 @@ function DeployPanel() {
       </ol>
       <p className="mt-2 text-xs text-muted">
         Connect the wallet that will own the house, on {NETWORK}, with at least 0.6 testnet TON.
-        If Keeper's confirmation preview ever hangs on loading, disconnect and reconnect by phone
-        QR instead (Connect wallet → Keeper → Mobile, scan with Keeper on your phone) — same
-        wallet, and signing works there.
         The deploy itself carries 0.5 TON into the house. Your wallet signs it here; no keys are
         shared with this site.
+      </p>
+      <p className="mt-3 text-xs text-muted">
+        If your wallet extension's confirmation preview hangs on loading — this happens with the
+        Keeper extension — the recommended route is the My Wallet extension instead. It is the
+        same owner wallet, just a different extension signing for it:
+      </p>
+      <ol className="mt-2 grid list-decimal gap-1 pl-5 text-xs text-muted">
+        <li>
+          Install My Wallet from{" "}
+          <a className="text-lime" href="https://mywallet.io" target="_blank" rel="noreferrer">
+            mywallet.io
+          </a>
+          .
+        </li>
+        <li>
+          Import your existing wallet inside the My Wallet extension only — type your recovery
+          phrase into the extension itself, never into this site or any chat.
+        </li>
+        <li>When it asks for the wallet format, choose the TON format.</li>
+        <li>
+          Open Settings in My Wallet, tap the version number 5 times, then switch the network to
+          Testnet.
+        </li>
+        <li>
+          Before signing anything, check the address My Wallet shows matches your owner wallet
+          address exactly, character for character. If it differs, stop — that is a different
+          wallet, and the house would belong to it instead.
+        </li>
+        <li>Come back here, connect with My Wallet, and deploy.</li>
+      </ol>
+      <p className="mt-2 text-xs text-muted">
+        Or disconnect and reconnect by phone QR instead (Connect wallet → your wallet → Mobile,
+        then scan the code with the wallet app on your phone) — same wallet, and signing works
+        there too.
       </p>
       {!account ? (
         <div className="mt-4">
@@ -183,8 +214,9 @@ function DeployPanel() {
           ) : null}
           {wrongNetwork ? (
             <p className="text-xs text-loss">
-              This wallet is connected on the wrong network. Switch Tonkeeper to {NETWORK}, then
-              reconnect.
+              This wallet is connected on the wrong network. Switch your wallet to {NETWORK},
+              then reconnect. In My Wallet that is Settings → tap the version number 5 times →
+              Testnet.
             </p>
           ) : null}
           {lowBalance ? (
@@ -204,8 +236,9 @@ function DeployPanel() {
             <div className="grid gap-2">
               <p className="text-xs text-muted">
                 Step 0 — your wallet has never sent a transaction, so it is not switched on yet,
-                and Keeper cannot preview the deploy until it is. Send 0.01 TON to yourself first
-                (it comes straight back to you, minus a tiny fee), approve in Keeper, then deploy.
+                and your wallet cannot preview the deploy until it is. Send 0.01 TON to yourself
+                first (it comes straight back to you, minus a tiny fee), approve it in your
+                wallet, then deploy. If the preview hangs, use the My Wallet route above.
               </p>
               <Pill className="big-cta" disabled={activating || wrongNetwork} onClick={() => void activateWallet()}>
                 {activating ? "Waiting for wallet…" : "Step 0: Activate wallet (0.01 TON to myself)"}

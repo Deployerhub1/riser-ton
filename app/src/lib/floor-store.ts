@@ -220,7 +220,7 @@ async function sendMessage(to: string, tonAmount: string, cell: Cell) {
   const nano = parseUnits(tonAmount);
   if (nano == null) throw new Error("That TON amount does not read.");
   await tonConnectUI.sendTransaction({
-    validUntil: Math.floor(Date.now() / 1000) + 600,
+    validUntil: Math.floor(Date.now() / 1000) + 300,
     network: NETWORK === "testnet" ? "-3" : "-239",
     from: tonConnectUI.account?.address,
     messages: [{ address: to, amount: nano.toString(), payload: payloadBase64(cell) }],

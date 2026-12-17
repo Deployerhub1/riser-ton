@@ -55,39 +55,136 @@ function Page() {
 }
 
 /**
+ * Registering injected extension wallets with TON Connect.
+ *
  * Keeper (the rebranded Tonkeeper) extension builds inject their TON Connect
  * bridge under different window keys: older builds use `window.tonkeeper`,
  * newer Keeper builds use `window.keeper`. The public wallets registry only
  * lists the `tonkeeper` key, so a Keeper extension that injects `keeper`
  * is never detected as installed and the modal falls back to the desktop
- * deeplink, which spins forever. Register Keeper explicitly under BOTH js
- * bridge keys (same registry metadata, same SSE bridge for the mobile QR /
- * universal-link flow) so whichever key the extension injects, the modal
- * sees it and connects through the extension. Every other wallet from the
- * registry stays available untouched.
+ * deeplink, which spins forever. The same goes for any injected key the
+ * registry does not list under that exact name.
+ *
+ * Fix: register every detected bridge key explicitly in includeWallets as an
+ * injectable-only entry (no bridgeUrl/universalLink/deepLink, so the SDK
+ * talks to the extension over its JS bridge, `window.<key>.tonconnect`, and
+ * never tries the HTTP/SSE bridge for it). The registry's own entries stay
+ * untouched for the mobile QR / universal-link flow — our entries therefore
+ * carry an "extension" name suffix, because @tonconnect/ui merges
+ * includeWallets into the registry list BY NAME and an entry named exactly
+ * like a registry wallet ("Keeper", "My Wallet", …) would replace that
+ * registry entry and its QR bridge.
+ *
+ * Each known key gets ITS OWN canonical metadata (appName, icon, about page
+ * and features from the public wallets registry, config.ton.org/wallets-v2.json)
+ * — never a cloned Keeper template. That matters beyond looks: appName must
+ * match what the wallet reports about itself, and features must not promise
+ * more than the wallet supports (OKX and HOT cap SendTransaction at 4
+ * messages and have no SignData). An unknown key gets a generic entry under
+ * its detected name, with no other wallet's icon or tondns.
  */
-/**
- * Injectable-only entry: no bridgeUrl/universalLink/deepLink, so the SDK
- * talks to the extension over its JS bridge (window.<key>.tonconnect) and
- * never tries the HTTP/SSE bridge for it. The registry's own Keeper entry
- * stays untouched for the mobile QR / universal-link flow — our entries
- * therefore carry an "extension" name suffix, because @tonconnect/ui
- * merges includeWallets into the registry list BY NAME and a plain
- * "Keeper" entry would replace the registry one (and its QR bridge).
- */
-const keeperWallet = (appName: string, jsBridgeKey: string) => ({
-  name: "Keeper extension",
-  appName,
+type ExtensionPlatform = "chrome" | "firefox" | "safari";
+
+const sendTransaction = (maxMessages: number, extraCurrencySupported: boolean) => ({
+  name: "SendTransaction" as const,
+  maxMessages,
+  extraCurrencySupported,
+});
+const signData = {
+  name: "SignData" as const,
+  types: ["text", "binary", "cell"] as ("text" | "binary" | "cell")[],
+};
+
+interface CanonicalWallet {
+  /** Registry display name; our entry adds the " extension" suffix. */
+  baseName: string;
+  appName: string;
+  imageUrl: string;
+  tondns?: string;
+  aboutUrl: string;
+  platforms: ExtensionPlatform[];
+  features: ReturnType<typeof sendTransaction>[] | (ReturnType<typeof sendTransaction> | typeof signData)[];
+}
+
+const keeperCanonical: CanonicalWallet = {
+  baseName: "Keeper",
+  appName: "tonkeeper",
   imageUrl: "https://config.ton.org/assets/tonkeeper.png",
   tondns: "tonkeeper.ton",
   aboutUrl: "https://tonkeeper.com",
-  jsBridgeKey,
-  platforms: ["chrome", "firefox"] as ("chrome" | "firefox")[],
-  features: [
-    { name: "SendTransaction" as const, maxMessages: 255, extraCurrencySupported: true },
-    { name: "SignData" as const, types: ["text", "binary", "cell"] as ("text" | "binary" | "cell")[] },
-  ],
-});
+  platforms: ["chrome", "firefox"],
+  features: [sendTransaction(255, true), signData],
+};
+
+/** Canonical registry metadata per injected window key (lowercased). */
+const CANONICAL_WALLETS: Record<string, CanonicalWallet> = {
+  // Both Keeper keys are the same wallet: appName stays "tonkeeper",
+  // only the jsBridgeKey follows whichever key was actually detected.
+  keeper: keeperCanonical,
+  tonkeeper: keeperCanonical,
+  mytonwallet: {
+    baseName: "My Wallet",
+    appName: "mytonwallet",
+    imageUrl: "https://config.ton.org/assets/mytonwallet.png",
+    aboutUrl: "https://mywallet.io",
+    platforms: ["chrome", "firefox"],
+    features: [sendTransaction(255, false), signData],
+  },
+  okxtonwallet: {
+    baseName: "OKX Wallet",
+    appName: "okxTonWallet",
+    imageUrl: "https://config.ton.org/assets/okxtonwallet.png",
+    aboutUrl: "https://www.okx.com/web3",
+    platforms: ["chrome", "firefox", "safari"],
+    features: [sendTransaction(4, false)],
+  },
+  hotwallet: {
+    baseName: "HOT",
+    appName: "hot",
+    imageUrl: "https://config.ton.org/assets/hot.png",
+    aboutUrl: "https://hot-labs.org/",
+    platforms: ["chrome", "firefox"],
+    features: [sendTransaction(4, false)],
+  },
+  telegram: {
+    baseName: "Telegram",
+    appName: "telegram",
+    imageUrl: "https://config.ton.org/assets/telegram.png",
+    aboutUrl: "https://telegram.org",
+    platforms: ["chrome", "firefox"],
+    features: [sendTransaction(255, false), signData],
+  },
+};
+
+/** One injectable-only includeWallets entry for a detected bridge key. */
+function extensionEntry(detected: { key: string; name: string }, name: string) {
+  const canonical = CANONICAL_WALLETS[detected.key.toLowerCase()];
+  if (canonical) {
+    return {
+      name,
+      appName: canonical.appName,
+      imageUrl: canonical.imageUrl,
+      ...(canonical.tondns ? { tondns: canonical.tondns } : {}),
+      aboutUrl: canonical.aboutUrl,
+      jsBridgeKey: detected.key,
+      platforms: canonical.platforms,
+      features: canonical.features,
+    };
+  }
+  // Unknown wallet: keep its detected name and key, claim nothing we do not
+  // know — no cloned Keeper icon/tondns, no SignData, and a conservative
+  // message cap (this site only ever sends one message at a time). The site
+  // icon is a neutral placeholder; the SDK requires an imageUrl.
+  return {
+    name,
+    appName: detected.key,
+    imageUrl: `${window.location.origin}/icon-180.png`,
+    aboutUrl: window.location.origin,
+    jsBridgeKey: detected.key,
+    platforms: ["chrome", "firefox"] as ExtensionPlatform[],
+    features: [sendTransaction(4, false)],
+  };
+}
 
 /**
  * Why we wait before mounting TonConnectUIProvider:
@@ -110,25 +207,33 @@ const keeperWallet = (appName: string, jsBridgeKey: string) => ({
  * Fix: poll scanInjectedWallets() every 100ms for up to ~2.5s before
  * mounting the provider. As soon as bridges appear we take a short grace
  * period to collect the rest (OKX/hotWallet may inject before Keeper),
- * then register EVERY detected key in includeWallets under a unique name.
- * If nothing injects (phone QR users, no extension, or the browser only
- * allows Keeper "when clicked"), we mount anyway after the timeout with
- * the explicit keeper/tonkeeper entries so the mobile QR flow works.
+ * then register EVERY detected key in includeWallets under a unique name,
+ * each with its own canonical metadata. If nothing injects (phone QR
+ * users, no extension, or the browser only allows the extension "when
+ * clicked"), we mount anyway after the timeout with the explicit
+ * keeper/tonkeeper entries — under two DIFFERENT names, or the by-name
+ * merge would drop one — so the mobile QR flow works.
  */
 function buildWalletsListConfiguration(detected: { key: string; name: string }[]) {
   if (detected.length === 0) {
     return {
-      includeWallets: [keeperWallet("keeper", "keeper"), keeperWallet("tonkeeper", "tonkeeper")],
+      includeWallets: [
+        extensionEntry({ key: "keeper", name: "Keeper" }, "Keeper extension (keeper)"),
+        extensionEntry({ key: "tonkeeper", name: "Keeper" }, "Keeper extension (tonkeeper)"),
+      ],
     };
   }
   const usedNames = new Set<string>();
   return {
     includeWallets: detected.map((w) => {
+      const baseName = CANONICAL_WALLETS[w.key.toLowerCase()]?.baseName ?? w.name;
       // Unique names, or @tonconnect/ui's by-name merge drops entries.
-      let name = `${w.name} extension`;
-      for (let n = 2; usedNames.has(name.toLowerCase()); n += 1) name = `${w.name} extension (${n})`;
+      let name = `${baseName} extension`;
+      for (let n = 2; usedNames.has(name.toLowerCase()); n += 1) {
+        name = `${baseName} extension (${n})`;
+      }
       usedNames.add(name.toLowerCase());
-      return { ...keeperWallet(w.key, w.key), name };
+      return extensionEntry(w, name);
     }),
   };
 }
