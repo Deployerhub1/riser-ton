@@ -6,9 +6,9 @@ import { useFloor } from "@/lib/floor-store";
 import { cn, shortAddr } from "@/lib/utils";
 
 const links = [
-  { to: "/", label: "Floor", exact: true },
-  { to: "/chapel", label: "Chapel", exact: false },
-  { to: "/wallet", label: "Wallet", exact: false },
+  { to: "/", label: "Floor", glyph: "♠", exact: true },
+  { to: "/chapel", label: "Chapel", glyph: "✦", exact: false },
+  { to: "/wallet", label: "Wallet", glyph: "◆", exact: false },
 ] as const;
 
 export function Shell({ children }: { children: ReactNode }) {
@@ -21,7 +21,9 @@ export function Shell({ children }: { children: ReactNode }) {
   const disconnect = useFloor((s) => s.disconnect);
   const [open, setOpen] = useState(false);
   const isOwner = sameAddress(account, owner);
-  const items = isOwner ? [...links, { to: "/house" as const, label: "House", exact: false }] : [...links];
+  const items = isOwner
+    ? [...links, { to: "/house" as const, label: "House", glyph: "⌂", exact: false }]
+    : [...links];
 
   useEffect(() => {
     void boot();
@@ -34,11 +36,19 @@ export function Shell({ children }: { children: ReactNode }) {
   return (
     <div className="app-shell">
       <aside className="rail">
-        <Link to="/" className="brand">
-          Covenant Floor
-          <span>RISER · TON</span>
+        <Link to="/" className="brand" aria-label="Covenant Floor, back to the floor">
+          <span className="brand-mark" aria-hidden="true">
+            C
+          </span>
+          <span>
+            <span className="brand-name">Covenant Floor</span>
+            <span className="brand-sub">
+              RISER · <b>TON</b>
+            </span>
+          </span>
         </Link>
-        <nav>
+        <p className="nav-label">The house</p>
+        <nav aria-label="Main">
           {items.map((item, i) => (
             <NavLink key={item.to} {...item} index={i + 1} path={path} />
           ))}
@@ -55,7 +65,7 @@ export function Shell({ children }: { children: ReactNode }) {
             <>House not deployed yet</>
           )}
           <br />
-          Loss split 70 / 15 / 10 / 5
+          Loss split <span className="split">70 / 15 / 10 / 5</span>
           <br />
           TON is gas. Value is RISER.
           <br />
@@ -65,20 +75,36 @@ export function Shell({ children }: { children: ReactNode }) {
 
       <div className="column">
         <header className="topbar">
-          <button type="button" className="menu-btn" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+          <button
+            type="button"
+            className="menu-btn"
+            onClick={() => setOpen((v) => !v)}
+            aria-expanded={open}
+          >
             {open ? "Close" : "Menu"}
           </button>
-          <Link to="/" className="brand menu-btn" style={{ padding: 0 }}>
+          <Link to="/" className="brand-mini" aria-label="Covenant Floor, back to the floor">
+            <span className="brand-mark" aria-hidden="true">
+              C
+            </span>
             Covenant
           </Link>
+          <span className="net-chip" aria-label={`TON ${NETWORK}`}>
+            <span className="dot" aria-hidden="true" />
+            TON {NETWORK}
+          </span>
           <div className="ml-auto">
             {account ? (
-              <button type="button" className="ghost" onClick={() => void disconnect()}>
-                Disconnect {shortAddr(account)}
-              </button>
+              <span className="wallet-chip">
+                <span className="dot" aria-hidden="true" />
+                {shortAddr(account)}
+                <button type="button" onClick={() => void disconnect()}>
+                  Disconnect
+                </button>
+              </span>
             ) : (
               <button type="button" className="pill" onClick={() => void connect()}>
-                Connect
+                Connect wallet
               </button>
             )}
           </div>
@@ -97,7 +123,47 @@ export function Shell({ children }: { children: ReactNode }) {
         ) : null}
 
         <main className="page">{children}</main>
+
+        <footer className="site-foot">
+          <div className="foot-inner">
+            <span className="foot-brand">Covenant Floor</span>
+            <span>
+              Twelve tables on TON. Randomness by Fortuna, the threshold-BLS VRF.
+            </span>
+            <span>
+              Loss split <span className="gold">70 / 15 / 10 / 5</span> — bank, burn, stakers,
+              buyback.
+            </span>
+            {HOUSE_ADDRESS ? (
+              <a href={`${EXPLORER}/${HOUSE_ADDRESS}`} target="_blank" rel="noreferrer">
+                House on the explorer
+              </a>
+            ) : (
+              <span>House not deployed yet — tables are preview rounds.</span>
+            )}
+            <span>TON is gas. Value is RISER.</span>
+          </div>
+        </footer>
       </div>
+
+      <nav className="bottom-nav" aria-label="Main">
+        {items.map((item) => {
+          const on = active(path, item.to, item.exact);
+          return (
+            <Link
+              key={item.to}
+              to={item.to}
+              className={cn(on && "is-active")}
+              aria-current={on ? "page" : undefined}
+            >
+              <span className="glyph" aria-hidden="true">
+                {item.glyph}
+              </span>
+              {item.label}
+            </Link>
+          );
+        })}
+      </nav>
     </div>
   );
 }
@@ -105,12 +171,14 @@ export function Shell({ children }: { children: ReactNode }) {
 function NavLink({
   to,
   label,
+  glyph,
   exact,
   path,
   index,
 }: {
   to: "/" | "/chapel" | "/wallet" | "/house";
   label: string;
+  glyph: string;
   exact: boolean;
   path: string;
   index: number;
@@ -118,8 +186,11 @@ function NavLink({
   const on = active(path, to, exact);
   return (
     <Link to={to} className={cn("nav-row", on && "is-active")} aria-current={on ? "page" : undefined}>
-      <span className="idx">{String(index).padStart(2, "0")}</span>
+      <span className="glyph" aria-hidden="true">
+        {glyph}
+      </span>
       {label}
+      <span className="idx">{String(index).padStart(2, "0")}</span>
     </Link>
   );
 }

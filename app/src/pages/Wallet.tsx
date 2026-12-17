@@ -39,7 +39,7 @@ export function WalletPage() {
   const weight = stakes.reduce((sum, lock) => sum + lock.weight, 0);
 
   return (
-    <div className="grid gap-5">
+    <div className="grid gap-7">
       <div>
         <p className="eyebrow">Your seat</p>
         <h1 className="page-title">Wallet</h1>

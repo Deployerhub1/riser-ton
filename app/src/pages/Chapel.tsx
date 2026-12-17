@@ -14,7 +14,7 @@ export function Chapel() {
   const [note, setNote] = useState("The pot is empty. Spending faith does not fill it.");
 
   return (
-    <div className="grid gap-5">
+    <div className="grid gap-7">
       <div>
         <p className="eyebrow">Off the vault</p>
         <h1 className="page-title">Chapel</h1>
@@ -48,7 +48,7 @@ export function Chapel() {
         </div>
       </div>
 
-      <div className="grid gap-3 lg:grid-cols-2">
+      <div className="grid gap-4 lg:grid-cols-2">
         <Panel>
           <h2 className="text-base font-bold">Tithe</h2>
           <p className="mt-2 text-sm text-muted">Prepay scrolls. 5 paid receive 6, scaling to 500 paid receiving 1,100. Allocate some into the open round and queue the rest. Closing refunds every unused scroll.</p>

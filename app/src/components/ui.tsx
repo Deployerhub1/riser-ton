@@ -29,7 +29,7 @@ export function Figure({
   tone?: "idle" | "gain" | "loss";
 }) {
   return (
-    <div className="min-w-0">
+    <div className="figure">
       <div className="figure-label">{label}</div>
       <div className={cn("figure-value", tone === "gain" && "text-lime", tone === "loss" && "text-loss")}>
         {value}

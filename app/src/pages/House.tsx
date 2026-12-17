@@ -198,7 +198,7 @@ export function HousePage() {
 
   if (houseRead === "not-deployed" || houseRead === "unread") {
     return (
-      <div className="grid gap-4">
+      <div className="grid gap-6">
         <div>
           <p className="eyebrow">Owner only</p>
           <h1 className="page-title">House not deployed yet</h1>
@@ -226,7 +226,7 @@ export function HousePage() {
   }
 
   return (
-    <div className="grid gap-4">
+    <div className="grid gap-6">
       <div>
         <p className="eyebrow">Owner</p>
         <h1 className="page-title">House</h1>

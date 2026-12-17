@@ -8,8 +8,10 @@ export function TablePage({ id }: { id: string }) {
   if (!table) {
     return (
       <div>
+        <p className="eyebrow">Covenant Floor</p>
         <h1 className="page-title">No such table</h1>
-        <Link to="/" className="mt-4 inline-flex text-lime">
+        <p className="lede">That table is not on this floor. The twelve that are, are one tap away.</p>
+        <Link to="/" className="pill mt-6">
           Back to the floor
         </Link>
       </div>
@@ -17,13 +19,20 @@ export function TablePage({ id }: { id: string }) {
   }
 
   return (
-    <div className="grid gap-4">
+    <div className="grid gap-6">
       <div>
-        <Link to="/" className="eyebrow">
-          Floor
+        <Link to="/" className="back-link">
+          ← The floor
         </Link>
         <h1 className="page-title">{table.name}</h1>
         <p className="lede">{table.line}</p>
+        <div className="hero-chips" style={{ marginTop: 18 }}>
+          <span className="chip gold">
+            {table.min} – {table.max} RISER
+          </span>
+          <span className="chip">Wagers from your vault</span>
+          <span className="chip">Wins return to your vault</span>
+        </div>
       </div>
       <Board table={table} />
     </div>

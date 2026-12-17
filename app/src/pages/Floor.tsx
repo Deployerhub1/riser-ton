@@ -4,6 +4,9 @@ import { explorerAddressUrl, FORTUNA_ADDRESS, NETWORK } from "@/lib/chain";
 import { useFloor } from "@/lib/floor-store";
 import { Figure, Panel } from "@/components/ui";
 
+/** Tables that settle on TON through Fortuna once the house and token are live. */
+const ON_TON = new Set(["roulette", "dice", "slots", "plinko", "keno", "baccarat", "hilo"]);
+
 export function Floor() {
   const houseRead = useFloor((s) => s.houseRead);
   const bank = useFloor((s) => s.bank);
@@ -21,30 +24,46 @@ export function Floor() {
           : "Set on the house";
 
   return (
-    <div className="grid gap-6">
-      <div>
-        <p className="eyebrow">TON {NETWORK}</p>
-        <h1 className="page-title">The floor</h1>
+    <div className="grid gap-8">
+      <section className="hero">
+        <p className="eyebrow">Covenant Floor · TON {NETWORK}</p>
+        <h1 className="page-title">
+          Twelve tables. <em>One covenant.</em>
+        </h1>
         <p className="lede">
-          Twelve tables. Wagers come out of the RISER vault. Wins return to that vault. The token is
-          still a placeholder until the Jetton token address is written onto the house.
+          Wagers come out of your RISER vault and wins return to that vault. Every live round is
+          settled on TON with randomness from Fortuna, and every loss is split in the open: bank,
+          burn, stakers, buyback.
         </p>
-      </div>
+        <div className="hero-chips">
+          <span className="chip">
+            <span className="dot" aria-hidden="true" />
+            {houseRead === "live"
+              ? "House live on TON"
+              : houseRead === "not-deployed"
+                ? "Preview rounds — house not deployed yet"
+                : "Reading the house"}
+          </span>
+          <span className="chip gold">Loss split 70 / 15 / 10 / 5</span>
+          <span className="chip">Fortuna VRF randomness</span>
+          <span className="chip">TON is gas · RISER is value</span>
+        </div>
+      </section>
 
       <Panel>
-        <div className="grid grid-cols-2 gap-5 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-x-5 gap-y-6 sm:grid-cols-4">
           <Figure label="Bank" value={show(houseRead, bank)} hint={houseRead === "live" && bank === "0" ? "Empty" : "RISER"} />
           <Figure label="Burned" value={show(houseRead, burned)} hint="RISER" />
           <Figure label="Staker pot" value={show(houseRead, stakerPot)} hint="RISER" />
           <Figure label="Buyback" value={show(houseRead, buyback)} hint="RISER" />
         </div>
-        <p className="mt-4 text-xs text-muted">
+        <p className="mt-5 text-[13px] leading-relaxed text-muted">
           RISER: {tokenLabel}.{" "}
           {houseRead === "not-deployed"
             ? "The house is not deployed on TON yet, so the tables below are preview rounds and no RISER moves."
             : "An empty bank stays empty. A failed read stays unread."}
         </p>
-        <p className="mt-2 text-xs text-muted">
+        <p className="mt-2 text-[13px] leading-relaxed text-muted">
           Randomness by Fortuna, the threshold-BLS VRF on TON.{" "}
           <a className="text-lime" href={explorerAddressUrl(FORTUNA_ADDRESS)} target="_blank" rel="noreferrer">
             See Fortuna on the explorer
@@ -54,25 +73,53 @@ export function Floor() {
         </p>
       </Panel>
 
-      <ul className="lobby">
-        {tables.map((table, i) => (
-          <li key={table.id}>
-            <Link to={`/table/${table.id}`} className="lobby-card">
-              <div className="lobby-art">{String(i + 1).padStart(2, "0")}</div>
-              <div className="lobby-body">
-                <div>
-                  <div className="eyebrow">{table.min} – {table.max} RISER</div>
-                  <div className="lobby-name">{table.name}</div>
-                  <p className="lobby-line">{table.line}</p>
-                </div>
-                <span className="arrow" aria-hidden="true">
-                  →
-                </span>
-              </div>
-            </Link>
-          </li>
-        ))}
-      </ul>
+      <section className="grid gap-5">
+        <div className="section-head">
+          <div>
+            <p className="eyebrow">Take a seat</p>
+            <h2 className="section-title">The tables</h2>
+          </div>
+          <p className="section-note">
+            Tables marked <span className="text-lime">On TON</span> settle through Fortuna once the
+            house is live. Tables marked <span className="text-gold">On this device</span> are
+            preview rounds for now — no RISER moves on them yet.
+          </p>
+        </div>
+
+        <ul className="lobby">
+          {tables.map((table, i) => {
+            const onTon = ON_TON.has(table.id);
+            return (
+              <li key={table.id}>
+                <Link to={`/table/${table.id}`} className="lobby-card">
+                  <div className="lobby-art">
+                    <span className="lobby-num">{String(i + 1).padStart(2, "0")}</span>
+                    <span className={onTon ? "badge" : "badge device"}>
+                      <span className="dot" aria-hidden="true" />
+                      {onTon ? "On TON" : "On this device"}
+                    </span>
+                    <span className="lobby-mark" aria-hidden="true">
+                      {table.mark}
+                    </span>
+                  </div>
+                  <div className="lobby-body">
+                    <div className="lobby-name">{table.name}</div>
+                    <p className="lobby-line">{table.line}</p>
+                    <div className="lobby-foot">
+                      <span className="lobby-range">
+                        <b>{table.min}</b> – <b>{table.max}</b> RISER
+                      </span>
+                      <span className="arrow" aria-hidden="true">
+                        Play →
+                      </span>
+                    </div>
+                  </div>
+                </Link>
+              </li>
+            );
+          })}
+        </ul>
+      </section>
     </div>
   );
 }
