@@ -1,8 +1,154 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useTonConnectUI, useTonWallet } from "@tonconnect/ui-react";
+import { Address } from "@ton/core";
+import { TonClient } from "@ton/ton";
 import { Field, Figure, Ghost, Panel, Pill } from "@/components/ui";
-import { explorerAddressUrl, HOUSE_ADDRESS, sameAddress } from "@/lib/chain";
+import {
+  explorerAddressUrl,
+  HOUSE_ADDRESS,
+  NETWORK,
+  sameAddress,
+  TONCENTER_ENDPOINT,
+} from "@/lib/chain";
+import { houseDeployFor } from "@/lib/deploy-house";
 import { jettonWalletOf, useFloor } from "@/lib/floor-store";
 import { shortAddr } from "@/lib/utils";
+
+/**
+ * One-tap house deploy for the owner. Tonkeeper alone cannot attach a
+ * contract to a transfer, so this page builds the exact deploy package
+ * for the connected wallet and asks the wallet to sign it. The connected
+ * wallet becomes the house owner, so connect the wallet you mean to own
+ * the house with, on the network shown, with at least 0.6 TON for the
+ * 0.5 TON deploy plus gas.
+ */
+function DeployPanel() {
+  const account = useFloor((s) => s.account);
+  const ton = useFloor((s) => s.ton);
+  const connect = useFloor((s) => s.connect);
+  const refresh = useFloor((s) => s.refresh);
+  const [tonConnectUI] = useTonConnectUI();
+  const wallet = useTonWallet();
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [houseState, setHouseState] = useState<"unknown" | "empty" | "live">("unknown");
+
+  const deploy = useMemo(() => (account ? houseDeployFor(account) : null), [account]);
+  const wantChain = NETWORK === "testnet" ? "-3" : "-239";
+  const wrongNetwork = Boolean(wallet && wallet.account.chain !== wantChain);
+  const balance = ton == null ? null : Number(ton);
+  const lowBalance = balance != null && balance < 0.6;
+  const pinnedMatches = Boolean(deploy && HOUSE_ADDRESS && sameAddress(deploy.address, HOUSE_ADDRESS));
+
+  useEffect(() => {
+    let cancelled = false;
+    setHouseState("unknown");
+    if (!deploy) return;
+    const client = new TonClient({ endpoint: TONCENTER_ENDPOINT });
+    client
+      .getContractState(Address.parse(deploy.address))
+      .then((state) => {
+        if (!cancelled) setHouseState(state.state === "active" ? "live" : "empty");
+      })
+      .catch(() => {
+        if (!cancelled) setHouseState("unknown");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [deploy]);
+
+  async function deployHouse() {
+    if (!deploy || busy) return;
+    setBusy(true);
+    setNote("Asking your wallet to sign the deploy. Check the amount and address there, then approve.");
+    try {
+      await tonConnectUI.sendTransaction({
+        validUntil: Math.floor(Date.now() / 1000) + 600,
+        network: wantChain,
+        messages: [
+          {
+            address: deploy.address,
+            amount: "500000000",
+            stateInit: deploy.stateInit,
+          },
+        ],
+      });
+      setNote(
+        "Deploy sent. Give it a few seconds, then refresh this page. If the house desk does not open, send Scop the house address below so the site can be pointed at it.",
+      );
+      window.setTimeout(() => void refresh(), 6000);
+    } catch {
+      setNote("The wallet did not approve it, so nothing was sent and no TON moved.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Panel>
+      <h2 className="text-base font-bold">Deploy the house on {NETWORK}</h2>
+      <p className="mt-2 text-xs text-muted">
+        Connect the wallet that will own the house, on {NETWORK}, with at least 0.6 testnet TON.
+        The deploy itself carries 0.5 TON into the house. Your wallet signs it here; no keys are
+        shared with this site.
+      </p>
+      {!account ? (
+        <div className="mt-4">
+          <Pill onClick={() => void connect()}>Connect owner wallet</Pill>
+        </div>
+      ) : (
+        <div className="mt-4 grid gap-3">
+          <p className="text-xs text-muted">
+            Owner wallet: {account}
+            {balance != null ? ` · balance ${ton} TON` : ""}
+          </p>
+          {deploy ? (
+            <p className="text-xs text-muted">
+              Your house will live at{" "}
+              <a className="text-lime" href={explorerAddressUrl(deploy.address)} target="_blank" rel="noreferrer">
+                {deploy.address}
+              </a>
+              {houseState === "live"
+                ? " — it is already live there, so do not deploy again."
+                : houseState === "empty"
+                  ? " — nothing is there yet, ready to deploy."
+                  : "."}
+            </p>
+          ) : null}
+          {wrongNetwork ? (
+            <p className="text-xs text-loss">
+              This wallet is connected on the wrong network. Switch Tonkeeper to {NETWORK}, then
+              reconnect.
+            </p>
+          ) : null}
+          {lowBalance ? (
+            <p className="text-xs text-loss">
+              Balance is under 0.6 TON. Faucet this exact wallet address first (@testgiver_ton_bot
+              on Telegram for testnet), then come back.
+            </p>
+          ) : null}
+          {deploy && HOUSE_ADDRESS && !pinnedMatches ? (
+            <p className="text-xs text-muted">
+              Heads up: this site is currently pointed at a different house address (
+              {shortAddr(HOUSE_ADDRESS)}). Deploying is still fine; afterwards send Scop the house
+              address above so the site can be pointed at your house.
+            </p>
+          ) : null}
+          <div>
+            <Pill
+              disabled={busy || wrongNetwork || lowBalance || houseState === "live" || !deploy}
+              onClick={() => void deployHouse()}
+            >
+              {busy ? "Waiting for wallet…" : `Deploy house (0.5 ${NETWORK} TON)`}
+            </Pill>
+          </div>
+          {note ? <p className="text-xs text-muted">{note}</p> : null}
+        </div>
+      )}
+    </Panel>
+  );
+}
 
 export function HousePage() {
   const account = useFloor((s) => s.account);
@@ -50,16 +196,19 @@ export function HousePage() {
     }
   }
 
-  if (houseRead === "not-deployed") {
+  if (houseRead === "not-deployed" || houseRead === "unread") {
     return (
-      <div>
-        <p className="eyebrow">Owner only</p>
-        <h1 className="page-title">House not deployed yet</h1>
-        <p className="lede">
-          The house contract is not deployed on TON yet, so there is no owner to read and no desk
-          to open. Once it is deployed and its address is set for this site, this page opens for
-          the owner wallet.
-        </p>
+      <div className="grid gap-4">
+        <div>
+          <p className="eyebrow">Owner only</p>
+          <h1 className="page-title">House not deployed yet</h1>
+          <p className="lede">
+            The house contract is not answering on {NETWORK} yet, so there is no desk to open.
+            Deploy it below with the owner wallet. Once it is live and this site points at it,
+            this page becomes the house desk.
+          </p>
+        </div>
+        <DeployPanel />
       </div>
     );
   }
