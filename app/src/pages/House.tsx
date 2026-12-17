@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTonConnectUI, useTonWallet } from "@tonconnect/ui-react";
-import { Address } from "@ton/core";
+import { Address, beginCell } from "@ton/core";
 import { TonClient } from "@ton/ton";
 import { Field, Figure, Ghost, Panel, Pill } from "@/components/ui";
 import {
@@ -33,6 +33,8 @@ function DeployPanel() {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [houseState, setHouseState] = useState<"unknown" | "empty" | "live">("unknown");
+  const [walletActive, setWalletActive] = useState<boolean | null>(null);
+  const [activating, setActivating] = useState(false);
 
   const deploy = useMemo(() => (account ? houseDeployFor(account) : null), [account]);
   const wantChain = NETWORK === "testnet" ? "-3" : "-239";
@@ -59,6 +61,51 @@ function DeployPanel() {
     };
   }, [deploy]);
 
+  useEffect(() => {
+    let cancelled = false;
+    setWalletActive(null);
+    if (!account) return;
+    const client = new TonClient({ endpoint: TONCENTER_ENDPOINT });
+    client
+      .getContractState(Address.parse(account))
+      .then((state) => {
+        if (!cancelled) setWalletActive(state.state === "active");
+      })
+      .catch(() => {
+        if (!cancelled) setWalletActive(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [account]);
+
+  async function activateWallet() {
+    if (!account || activating) return;
+    setActivating(true);
+    setNote("Asking your wallet to send 0.01 TON to itself. Approve it in Keeper — this switches your wallet on.");
+    try {
+      const self = Address.parse(account).toString({
+        bounceable: false,
+        testOnly: NETWORK === "testnet",
+      });
+      await tonConnectUI.sendTransaction({
+        validUntil: Math.floor(Date.now() / 1000) + 600,
+        network: wantChain,
+        from: wallet?.account.address,
+        messages: [{ address: self, amount: "10000000" }],
+      });
+      setNote("Activation sent. Give it a few seconds — your wallet is now switched on, then tap Deploy house.");
+      window.setTimeout(() => {
+        setWalletActive(true);
+        void refresh();
+      }, 6000);
+    } catch {
+      setNote("The wallet did not approve it, so nothing was sent and no TON moved.");
+    } finally {
+      setActivating(false);
+    }
+  }
+
   async function deployHouse() {
     if (!deploy || busy) return;
     setBusy(true);
@@ -67,11 +114,13 @@ function DeployPanel() {
       await tonConnectUI.sendTransaction({
         validUntil: Math.floor(Date.now() / 1000) + 600,
         network: wantChain,
+        from: wallet?.account.address,
         messages: [
           {
             address: deploy.address,
             amount: "500000000",
             stateInit: deploy.stateInit,
+            payload: beginCell().endCell().toBoc().toString("base64"),
           },
         ],
       });
@@ -147,6 +196,18 @@ function DeployPanel() {
               {shortAddr(HOUSE_ADDRESS)}). Deploying is still fine; afterwards send Scop the house
               address above so the site can be pointed at your house.
             </p>
+          ) : null}
+          {walletActive === false ? (
+            <div className="grid gap-2">
+              <p className="text-xs text-muted">
+                Step 0 — your wallet has never sent a transaction, so it is not switched on yet,
+                and Keeper cannot preview the deploy until it is. Send 0.01 TON to yourself first
+                (it comes straight back to you, minus a tiny fee), approve in Keeper, then deploy.
+              </p>
+              <Pill className="big-cta" disabled={activating || wrongNetwork} onClick={() => void activateWallet()}>
+                {activating ? "Waiting for wallet…" : "Step 0: Activate wallet (0.01 TON to myself)"}
+              </Pill>
+            </div>
           ) : null}
           <div>
             <Pill

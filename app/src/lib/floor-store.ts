@@ -222,6 +222,7 @@ async function sendMessage(to: string, tonAmount: string, cell: Cell) {
   await tonConnectUI.sendTransaction({
     validUntil: Math.floor(Date.now() / 1000) + 600,
     network: NETWORK === "testnet" ? "-3" : "-239",
+    from: tonConnectUI.account?.address,
     messages: [{ address: to, amount: nano.toString(), payload: payloadBase64(cell) }],
   });
 }
