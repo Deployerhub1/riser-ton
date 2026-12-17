@@ -1,4 +1,4 @@
-import { StrictMode, useEffect } from "react";
+import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { TonConnectUIProvider, useTonConnectUI } from "@tonconnect/ui-react";
 import { Shell } from "@/components/shell";
@@ -92,28 +92,109 @@ const keeperWallet = (appName: string, jsBridgeKey: string) => ({
 });
 
 /**
- * One more safety net, because the modal saying "Seems you don't have
- * installed Keeper browser extension" while Keeper sits right there in the
- * toolbar is exactly the failure Ibrahim hit: extensions inject at document
- * start, so scan window now and register any bridge found under an
- * unexpected key explicitly in includeWallets. That keeps extension connect
- * working in normal production mode — no QA mode, no warning banner. (If
- * the browser only allows Keeper "when clicked", nothing is injected at
- * all — the shell's status line explains that case in plain words.)
+ * Why we wait before mounting TonConnectUIProvider:
+ *
+ * With enableQaMode() the extension connected, without it the modal again
+ * said "Seems you don't have installed Keeper browser extension" — and QA
+ * mode paints a red "Unsafe for Production" banner, so it cannot ship.
+ * Two things were defeating includeWallets registration:
+ *
+ * 1. Timing. The old startup scan ran once, synchronously, before Keeper
+ *    had injected its bridge, so the detected-keys list was empty and only
+ *    the guessed `keeper`/`tonkeeper` keys were registered — neither of
+ *    which is necessarily the key Keeper actually injects under. The
+ *    shell's detection line found Keeper later because it re-scans.
+ * 2. Name merging. @tonconnect/ui merges includeWallets into the registry
+ *    list BY NAME (mergeConcat('name', …)), so two entries both named
+ *    "Keeper" collapse into the first one. Registering guessed keys under
+ *    one name therefore kept only the first guess.
+ *
+ * Fix: poll scanInjectedWallets() every 100ms for up to ~2.5s before
+ * mounting the provider. As soon as bridges appear we take a short grace
+ * period to collect the rest (OKX/hotWallet may inject before Keeper),
+ * then register EVERY detected key in includeWallets under a unique name.
+ * If nothing injects (phone QR users, no extension, or the browser only
+ * allows Keeper "when clicked"), we mount anyway after the timeout with
+ * the explicit keeper/tonkeeper entries so the mobile QR flow works.
  */
-const detectedAtStartup = scanInjectedWallets().filter(
-  (w) => w.key !== "keeper" && w.key !== "tonkeeper",
-);
+function buildWalletsListConfiguration(detected: { key: string; name: string }[]) {
+  if (detected.length === 0) {
+    return {
+      includeWallets: [keeperWallet("keeper", "keeper"), keeperWallet("tonkeeper", "tonkeeper")],
+    };
+  }
+  const usedNames = new Set<string>();
+  return {
+    includeWallets: detected.map((w) => {
+      // Unique names, or @tonconnect/ui's by-name merge drops entries.
+      let name = w.name;
+      for (let n = 2; usedNames.has(name.toLowerCase()); n += 1) name = `${w.name} (${n})`;
+      usedNames.add(name.toLowerCase());
+      return { ...keeperWallet(w.key, w.key), name };
+    }),
+  };
+}
 
-const walletsListConfiguration = {
-  includeWallets: [
-    keeperWallet("keeper", "keeper"),
-    keeperWallet("tonkeeper", "tonkeeper"),
-    ...detectedAtStartup.map((w) => ({ ...keeperWallet(w.key, w.key), name: w.name })),
-  ],
-};
+function OpeningFloor() {
+  return (
+    <div
+      role="status"
+      aria-label="Opening the floor"
+      style={{
+        minHeight: "100dvh",
+        display: "grid",
+        placeItems: "center",
+        background: "#060a07",
+        color: "#e8e3d5",
+      }}
+    >
+      <div style={{ textAlign: "center", display: "grid", gap: 14, justifyItems: "center" }}>
+        <span className="brand-mark" aria-hidden="true" style={{ width: 56, height: 56, fontSize: 26 }}>
+          C
+        </span>
+        <p style={{ margin: 0, letterSpacing: "0.14em", textTransform: "uppercase", fontSize: 13 }}>
+          Opening the floor…
+        </p>
+      </div>
+    </div>
+  );
+}
 
 function App() {
+  const [walletsListConfiguration, setWalletsListConfiguration] = useState<ReturnType<
+    typeof buildWalletsListConfiguration
+  > | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const started = Date.now();
+    let firstFoundAt: number | null = null;
+    let latest = scanInjectedWallets();
+
+    const finish = () => {
+      if (!cancelled) setWalletsListConfiguration(buildWalletsListConfiguration(latest));
+    };
+
+    const timer = window.setInterval(() => {
+      latest = scanInjectedWallets();
+      const now = Date.now();
+      if (latest.length > 0 && firstFoundAt === null) firstFoundAt = now;
+      const collectedAll =
+        firstFoundAt !== null && now - firstFoundAt >= 400; // grace for slower extensions
+      if (collectedAll || now - started >= 2500) {
+        window.clearInterval(timer);
+        finish();
+      }
+    }, 100);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  if (!walletsListConfiguration) return <OpeningFloor />;
+
   return (
     <TonConnectUIProvider
       manifestUrl={`${window.location.origin}/tonconnect-manifest.json`}
