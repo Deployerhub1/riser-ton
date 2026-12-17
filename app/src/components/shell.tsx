@@ -1,15 +1,16 @@
 import type { ReactNode } from "react";
 import { Link, usePath } from "@/lib/router";
 import { useEffect, useState } from "react";
-import { EXPLORER, HOUSE_ADDRESS, NETWORK } from "@/lib/chain";
+import { EXPLORER, HOUSE_ADDRESS, NETWORK, sameAddress } from "@/lib/chain";
 import { useFloor } from "@/lib/floor-store";
 import { cn, shortAddr } from "@/lib/utils";
 import { keeperPresentOnPage, scanInjectedWallets } from "@/lib/wallet-detect";
 
 /**
- * Tab navigation. House is always here — owner or not, connected or not —
- * because the house deploy lives on that page and nobody should have to
- * hunt for it. The page itself explains who can do what once you land.
+ * Tab navigation. The House tab is the owner's desk: it shows while the
+ * house is not deployed yet (so the deploy is easy to find) and whenever
+ * the connected wallet is the owner. Once the house is live, players who
+ * are not the owner do not see it at all.
  */
 const links = [
   { to: "/", label: "Floor", glyph: "♠", exact: true, hint: "" },
@@ -21,6 +22,10 @@ const links = [
 export function Shell({ children }: { children: ReactNode }) {
   const path = usePath();
   const account = useFloor((s) => s.account);
+  const owner = useFloor((s) => s.owner);
+  const houseRead = useFloor((s) => s.houseRead);
+  const showHouse = houseRead !== "live" || sameAddress(account, owner);
+  const visibleLinks = links.filter((item) => item.to !== "/house" || showHouse);
   const notice = useFloor((s) => s.notice);
   const boot = useFloor((s) => s.boot);
   const connect = useFloor((s) => s.connect);
@@ -74,9 +79,11 @@ export function Shell({ children }: { children: ReactNode }) {
               <span className="dot" aria-hidden="true" />
               TON {NETWORK}
             </span>
-            <Link to="/house" className="head-house" aria-label="House page — deploy the house">
-              ⌂ House · Deploy
-            </Link>
+            {showHouse ? (
+              <Link to="/house" className="head-house" aria-label="House page — owner desk">
+                ⌂ House{houseRead === "live" ? "" : " · Deploy"}
+              </Link>
+            ) : null}
             {account ? (
               <span className="wallet-chip">
                 <span className="dot" aria-hidden="true" />
@@ -95,7 +102,7 @@ export function Shell({ children }: { children: ReactNode }) {
 
         <nav className="tab-nav" aria-label="Main">
           <div className="tab-nav-inner">
-            {links.map((item) => {
+            {visibleLinks.map((item) => {
               const on = active(path, item.to, item.exact);
               return (
                 <Link
@@ -108,7 +115,7 @@ export function Shell({ children }: { children: ReactNode }) {
                     {item.glyph}
                   </span>
                   {item.label}
-                  {item.hint ? <span className="tab-hint">{item.hint}</span> : null}
+                  {item.hint && houseRead !== "live" ? <span className="tab-hint">{item.hint}</span> : null}
                 </Link>
               );
             })}
@@ -166,7 +173,7 @@ export function Shell({ children }: { children: ReactNode }) {
       </div>
 
       <nav className="bottom-nav" aria-label="Main">
-        {links.map((item) => {
+        {visibleLinks.map((item) => {
           const on = active(path, item.to, item.exact);
           return (
             <Link
@@ -179,7 +186,7 @@ export function Shell({ children }: { children: ReactNode }) {
                 {item.glyph}
               </span>
               {item.label}
-              {item.hint ? <span className="bottom-hint">{item.hint}</span> : null}
+              {item.hint && houseRead !== "live" ? <span className="bottom-hint">{item.hint}</span> : null}
             </Link>
           );
         })}

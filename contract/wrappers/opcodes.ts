@@ -13,6 +13,8 @@ export const OP = {
   Withdraw: 0x52495304, //            {amount:coins}
   Play: 0x52495305, //                {game:uint8, choice:uint16, stake:coins, picks:uint64}
   Reclaim: 0x52495306, //             {queryId:uint64}
+  OwnerWithdrawBank: 0x52495307, //   {amount:coins}    owner, amount <= bank - reserved
+  OwnerWithdrawTon: 0x52495308, //    {amount:coins}    owner, keeps >= 0.1 TON in house
 
   // TEP-74 jetton
   JettonTransfer: 0x0f8a7ea5, //          house -> houseJettonWallet

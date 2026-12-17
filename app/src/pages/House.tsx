@@ -11,7 +11,7 @@ import {
   TONCENTER_ENDPOINT,
 } from "@/lib/chain";
 import { houseDeployFor } from "@/lib/deploy-house";
-import { jettonWalletOf, useFloor } from "@/lib/floor-store";
+import { formatUnits, jettonWalletOf, parseUnits, useFloor } from "@/lib/floor-store";
 import { shortAddr } from "@/lib/utils";
 
 /**
@@ -168,6 +168,8 @@ export function HousePage() {
   const owner = useFloor((s) => s.owner);
   const houseRead = useFloor((s) => s.houseRead);
   const bank = useFloor((s) => s.bank);
+  const reserved = useFloor((s) => s.reserved);
+  const houseTon = useFloor((s) => s.houseTon);
   const burned = useFloor((s) => s.burned);
   const nonce = useFloor((s) => s.nonce);
   const stakerPot = useFloor((s) => s.stakerPot);
@@ -180,13 +182,28 @@ export function HousePage() {
   const setDead = useFloor((s) => s.setDead);
   const setJettonWallet = useFloor((s) => s.setJettonWallet);
   const fundBank = useFloor((s) => s.fundBank);
+  const withdrawBank = useFloor((s) => s.withdrawBank);
+  const withdrawHouseTon = useFloor((s) => s.withdrawHouseTon);
   const [tokenInput, setTokenInput] = useState("");
   const [deadInput, setDeadInput] = useState("");
   const [walletInput, setWalletInput] = useState("");
   const [walletNote, setWalletNote] = useState("");
   const [fund, setFund] = useState("");
+  const [takeBank, setTakeBank] = useState("");
+  const [takeTon, setTakeTon] = useState("");
 
   const isOwner = sameAddress(account, owner);
+  const bankUnits = bank == null ? null : parseUnits(bank);
+  const reservedUnits = reserved == null ? null : parseUnits(reserved);
+  const withdrawable =
+    bankUnits != null && reservedUnits != null
+      ? formatUnits(bankUnits > reservedUnits ? bankUnits - reservedUnits : 0n)
+      : null;
+  const houseTonUnits = houseTon == null ? null : parseUnits(houseTon);
+  const tonWithdrawable =
+    houseTonUnits != null
+      ? formatUnits(houseTonUnits > 100_000_000n ? houseTonUnits - 100_000_000n : 0n)
+      : null;
   const tokenSet = Boolean(token);
   const walletSet = Boolean(houseJettonWallet);
 
@@ -246,7 +263,7 @@ export function HousePage() {
       <div>
         <p className="eyebrow">Owner only</p>
         <h1 className="mega-title">House desk closed</h1>
-        <p className="lede">This page opens only when the owner wallet is connected. The owner is {shortAddr(owner)}.</p>
+        <p className="lede">This is the owner's desk — depositing into the house, taking money out, and the house settings live here, and only the owner wallet can open it. Connect the owner wallet ({shortAddr(owner)}) to continue.</p>
       </div>
     );
   }
@@ -263,6 +280,9 @@ export function HousePage() {
       <Panel>
         <div className="grid grid-cols-2 gap-5 sm:grid-cols-3">
           <Figure label="Bank" value={bank ?? "Unread"} hint={bank === "0" ? "Empty" : "RISER"} />
+          <Figure label="Set aside for playing rounds" value={reserved ?? "Unread"} hint="RISER" />
+          <Figure label="You can take out" value={withdrawable ?? "Unread"} hint="RISER" />
+          <Figure label="TON in the house" value={houseTon ?? "Unread"} hint="TON" />
           <Figure label="Burned" value={burned ?? "Unread"} hint="RISER" />
           <Figure label="Nonce" value={nonce ?? "Unread"} />
           <Figure label="Staker pot" value={stakerPot ?? "Unread"} hint="RISER" />
@@ -361,6 +381,52 @@ export function HousePage() {
           </label>
           <Pill disabled={!tokenSet || !fund} onClick={() => void fundBank(fund)}>
             Fund
+          </Pill>
+        </div>
+      </Panel>
+
+      <Panel>
+        <h2 className="panel-title">Take RISER out of the bank</h2>
+        <p className="mt-2 text-xs text-muted">
+          Sends RISER from the house bank back to your owner wallet. Bank: {bank ?? "unread"} RISER.
+          Set aside for rounds still playing: {reserved ?? "unread"} RISER — that part can never be
+          taken out until those rounds settle. You can take out up to {withdrawable ?? "—"} RISER
+          right now. It carries 0.2 TON for gas.
+        </p>
+        <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
+          <label className="grid flex-1 gap-1">
+            <span className="label">Amount (RISER)</span>
+            <Field inputMode="decimal" value={takeBank} onChange={(e) => setTakeBank(e.target.value)} placeholder="Amount" aria-label="Bank withdrawal amount" />
+          </label>
+          <Ghost disabled={!withdrawable || withdrawable === "0"} onClick={() => setTakeBank(withdrawable ?? "")}>
+            Take all available
+          </Ghost>
+          <Pill disabled={!walletSet || !takeBank} onClick={() => void withdrawBank(takeBank)}>
+            Withdraw to my wallet
+          </Pill>
+        </div>
+        {!walletSet ? (
+          <p className="mt-3 text-xs text-muted">Set the house jetton wallet above first — RISER leaves the house through it.</p>
+        ) : null}
+      </Panel>
+
+      <Panel>
+        <h2 className="panel-title">Take TON out of the house</h2>
+        <p className="mt-2 text-xs text-muted">
+          The house holds {houseTon ?? "unread"} TON for gas and Fortuna answers. You can take out
+          up to {tonWithdrawable ?? "—"} TON — at least 0.1 TON always stays in the house so rounds
+          can keep settling.
+        </p>
+        <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
+          <label className="grid flex-1 gap-1">
+            <span className="label">Amount (TON)</span>
+            <Field inputMode="decimal" value={takeTon} onChange={(e) => setTakeTon(e.target.value)} placeholder="Amount" aria-label="House TON withdrawal amount" />
+          </label>
+          <Ghost disabled={!tonWithdrawable || tonWithdrawable === "0"} onClick={() => setTakeTon(tonWithdrawable ?? "")}>
+            Take all available
+          </Ghost>
+          <Pill disabled={!takeTon} onClick={() => void withdrawHouseTon(takeTon)}>
+            Withdraw TON to my wallet
           </Pill>
         </div>
       </Panel>

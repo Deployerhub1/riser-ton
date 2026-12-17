@@ -446,3 +446,66 @@ test('partial payout splits only the net loss; keno cap; baccarat tie push', asy
   assert.equal((await c.lastOf(c.player.address)).payout, 100n * TOK);
   assert.equal(await c.num('stakerPot'), staker0);
 });
+
+test('owner withdraw bank: happy path sends jettons to owner, deducts bank', async () => {
+  const c = await setup({ fundBank: 1000n * TOK, deposit: 0n });
+  const res = await c.send(c.owner, toNano('0.05'),
+    beginCell().storeUint(OP.OwnerWithdrawBank, 32).storeCoins(400n * TOK).endCell());
+  c.ok(res);
+  assert.equal(await c.num('bank'), 600n * TOK);
+  const tx = c.outbound(res, c.jettonWallet.address, OP.JettonTransfer);
+  assert.ok(tx, 'jetton transfer to house jetton wallet');
+  const s = tx.inMessage.body.beginParse();
+  s.loadUint(32); s.loadUint(64);
+  assert.equal(s.loadCoins(), 400n * TOK);
+  assert.ok(s.loadAddress().equals(c.owner.address));
+  // zero amount rejected
+  c.fails(await c.send(c.owner, toNano('0.05'),
+    beginCell().storeUint(OP.OwnerWithdrawBank, 32).storeCoins(0).endCell()));
+});
+
+test('owner withdraw bank: non-owner rejected, reserved part untouchable', async () => {
+  const c = await setup({ fundBank: 1000n * TOK, deposit: 1000n * TOK });
+  // non-owner cannot touch the bank at all
+  c.fails(await c.send(c.player, toNano('0.05'),
+    beginCell().storeUint(OP.OwnerWithdrawBank, 32).storeCoins(1n * TOK).endCell()));
+  // pending dice game: bank 1100, reserved 230 -> withdrawable 870
+  c.ok(await c.play(GAME.Dice, 0, 100n * TOK));
+  assert.equal(await c.num('bank'), 1100n * TOK);
+  assert.equal(await c.num('reserved'), 230n * TOK);
+  c.fails(await c.send(c.owner, toNano('0.05'),
+    beginCell().storeUint(OP.OwnerWithdrawBank, 32).storeCoins(871n * TOK).endCell()));
+  assert.equal(await c.num('bank'), 1100n * TOK);
+  // exactly bank - reserved works and leaves bank == reserved
+  c.ok(await c.send(c.owner, toNano('0.05'),
+    beginCell().storeUint(OP.OwnerWithdrawBank, 32).storeCoins(870n * TOK).endCell()));
+  assert.equal(await c.num('bank'), 230n * TOK);
+  assert.equal(await c.num('reserved'), 230n * TOK);
+  // nothing more can leave while the game is pending
+  c.fails(await c.send(c.owner, toNano('0.05'),
+    beginCell().storeUint(OP.OwnerWithdrawBank, 32).storeCoins(1n).endCell()));
+});
+
+test('owner withdraw TON: sweep above reserve, floor enforced, non-owner rejected', async () => {
+  const c = await setup({ configure: false });
+  // house deployed with 2 TON in setup; top up to a known-ish level
+  c.ok(await c.send(c.owner, toNano('1'), beginCell().endCell()));
+  const balBefore = (await c.blockchain.getContract(c.address)).balance;
+  assert.ok(balBefore > toNano('2.5'), 'house holds deploy + top-up TON');
+  // non-owner rejected
+  c.fails(await c.send(c.player, toNano('0.05'),
+    beginCell().storeUint(OP.OwnerWithdrawTon, 32).storeCoins(toNano('0.5')).endCell()));
+  // sweeping everything (dipping into the 0.1 reserve) rejected
+  c.fails(await c.send(c.owner, toNano('0.05'),
+    beginCell().storeUint(OP.OwnerWithdrawTon, 32).storeCoins(balBefore).endCell()));
+  // happy sweep: 1 TON to owner
+  const ownerBefore = (await c.blockchain.getContract(c.owner.address)).balance;
+  const res = await c.send(c.owner, toNano('0.05'),
+    beginCell().storeUint(OP.OwnerWithdrawTon, 32).storeCoins(toNano('1')).endCell());
+  c.ok(res);
+  const houseAfter = (await c.blockchain.getContract(c.address)).balance;
+  assert.ok(houseAfter >= toNano('0.1'), 'reserve floor kept');
+  assert.ok(houseAfter < balBefore - toNano('0.9'), 'TON left the house');
+  const ownerAfter = (await c.blockchain.getContract(c.owner.address)).balance;
+  assert.ok(ownerAfter > ownerBefore, 'owner received the sweep (net of gas)');
+});

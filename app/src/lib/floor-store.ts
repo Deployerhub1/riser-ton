@@ -38,6 +38,8 @@ type FloorState = {
   vault: string | null;
   vaultRaw: string | null;
   bank: string | null;
+  reserved: string | null;
+  houseTon: string | null;
   burned: string | null;
   nonce: string | null;
   stakerPot: string | null;
@@ -59,6 +61,8 @@ type FloorState = {
   setDead: (dead: string) => Promise<void>;
   setJettonWallet: (wallet: string) => Promise<void>;
   fundBank: (amount: string) => Promise<void>;
+  withdrawBank: (amount: string) => Promise<void>;
+  withdrawHouseTon: (amount: string) => Promise<void>;
   reclaim: (queryId: string) => Promise<void>;
   playOnChain: (
     table: TableId,
@@ -239,6 +243,8 @@ export const useFloor = create<FloorState>((set, get) => ({
   vault: null,
   vaultRaw: null,
   bank: null,
+  reserved: null,
+  houseTon: null,
   burned: null,
   nonce: null,
   stakerPot: null,
@@ -309,6 +315,8 @@ export const useFloor = create<FloorState>((set, get) => ({
       const next: Partial<FloorState> = {
         houseRead: "not-deployed",
         bank: null,
+        reserved: null,
+        houseTon: null,
         burned: null,
         nonce: null,
         stakerPot: null,
@@ -334,8 +342,9 @@ export const useFloor = create<FloorState>((set, get) => ({
     }
 
     try {
-      const [bank, burned, nonce, stakerPot, buyback, dead, token, owner] = await Promise.all([
+      const [bank, reserved, burned, nonce, stakerPot, buyback, dead, token, owner] = await Promise.all([
         readInt(house, "bank"),
+        readInt(house, "reserved"),
         readInt(house, "burned"),
         readInt(house, "nonce"),
         readInt(house, "stakerPot"),
@@ -346,6 +355,7 @@ export const useFloor = create<FloorState>((set, get) => ({
       ]);
       const next: Partial<FloorState> = {
         bank: formatUnits(bank),
+        reserved: formatUnits(reserved),
         burned: formatUnits(burned),
         nonce: nonce.toString(),
         stakerPot: formatUnits(stakerPot),
@@ -369,6 +379,12 @@ export const useFloor = create<FloorState>((set, get) => ({
         next.houseJettonWallet = wallet ? friendlyAddress(wallet) : null;
       } catch {
         next.houseJettonWallet = null;
+      }
+
+      try {
+        next.houseTon = formatUnits(await client.getBalance(house));
+      } catch {
+        next.houseTon = null;
       }
 
       if (account) {
@@ -402,6 +418,8 @@ export const useFloor = create<FloorState>((set, get) => ({
       set({
         houseRead: "unread",
         bank: null,
+        reserved: null,
+        houseTon: null,
         burned: null,
         nonce: null,
         stakerPot: null,
@@ -422,6 +440,36 @@ export const useFloor = create<FloorState>((set, get) => ({
 
   fundBank: async (amount) => {
     await jettonMove(get, set, amount, OPCODES.FundBank, "Fund the house bank.");
+  },
+
+  withdrawBank: async (amount) => {
+    const units = parseUnits(amount);
+    if (units == null || units <= 0n) {
+      set({ notice: { tone: "err", text: "Enter a RISER amount greater than zero." } });
+      return;
+    }
+    await houseMessage(
+      get,
+      set,
+      "Take RISER out of the house bank into your wallet. Money set aside for rounds still playing stays in the bank.",
+      "0.2",
+      beginCell().storeUint(OPCODES.OwnerWithdrawBank, 32).storeCoins(units).endCell(),
+    );
+  },
+
+  withdrawHouseTon: async (amount) => {
+    const units = parseUnits(amount);
+    if (units == null || units <= 0n) {
+      set({ notice: { tone: "err", text: "Enter a TON amount greater than zero." } });
+      return;
+    }
+    await houseMessage(
+      get,
+      set,
+      "Take TON out of the house into your wallet. At least 0.1 TON always stays in the house for gas.",
+      "0.05",
+      beginCell().storeUint(OPCODES.OwnerWithdrawTon, 32).storeCoins(units).endCell(),
+    );
   },
 
   withdraw: async (amount) => {

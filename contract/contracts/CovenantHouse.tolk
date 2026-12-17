@@ -40,6 +40,8 @@ const E_NOT_PLAYER:       int = 112;
 const E_TOO_EARLY:        int = 113;
 const E_ZERO_AMOUNT:      int = 114;
 const E_TOKEN_FIRST:      int = 115;
+const E_RESERVED:         int = 116;   // bank amount is reserved for pending payouts
+const E_TON_RESERVE:      int = 117;   // would dip into the house TON reserve
 
 // ===== Constants =====
 // Raw jetton units, 9 decimals assumed (1 token = 1_000_000_000).
@@ -53,6 +55,7 @@ const PLAY_RESERVE:   coins = ton("0.05");  // kept by house for gas/storage
 const CALLBACK_GAS:   coins = ton("0.05");  // asked back from Fortuna
 const JETTON_MSG_TON: coins = ton("0.1");   // attached to a withdraw transfer
 const DEAD_MSG_TON:   coins = ton("0.05");  // attached to a burn transfer
+const TON_RESERVE:    coins = ton("0.1");   // house TON floor (gas/storage/VRF callbacks)
 const PENDING_TTL:    int = 3600;           // seconds until Reclaim opens
 
 const TAG_DEPOSIT: int = 0x52495344;        // "RISD" forward-payload tag
@@ -94,6 +97,8 @@ struct (0x52495305) Play {
     picks:  uint64
 }
 struct (0x52495306) Reclaim             { queryId: uint64 }
+struct (0x52495307) OwnerWithdrawBank   { amount: coins }
+struct (0x52495308) OwnerWithdrawTon    { amount: coins }
 
 // TEP-74 inbound: sent by houseJettonWallet after a jetton transfer to us.
 //   0x7362d09c queryId:uint64 amount:coins sender:address forwardPayload
@@ -712,6 +717,42 @@ fun onInternalMessage(in: InMessage) {
         s.counters = cnt.toCell();
         s.maps = maps.toCell();
         s.save();
+        return;
+    }
+
+    // --- Owner withdraws bank jettons (never the reserved part) ---
+    if (op == 0x52495307) {
+        assert (sender == s.owner) throw E_NOT_OWNER;
+        assert (cfg.tokenSet) throw E_TOKEN_NOT_SET;
+        assert (cfg.walletSet) throw E_WALLET_NOT_SET;
+        val amount = body.loadCoins();
+        assert (amount > 0) throw E_ZERO_AMOUNT;
+        // Pending games have first claim: bank must keep covering reserved.
+        assert (amount <= cnt.bank - cnt.reserved) throw E_RESERVED;
+        cnt.bank -= amount;
+        s.config = cfg.toCell();
+        s.counters = cnt.toCell();
+        s.maps = maps.toCell();
+        s.save();
+        sendJettonTransfer(cfg.houseJettonWallet, amount, s.owner, 0,
+            JETTON_MSG_TON, 1);
+        return;
+    }
+
+    // --- Owner sweeps house TON above the reserve floor ---
+    if (op == 0x52495308) {
+        assert (sender == s.owner) throw E_NOT_OWNER;
+        val amount = body.loadCoins();
+        assert (amount > 0) throw E_ZERO_AMOUNT;
+        // contract balance here includes the TON attached to this message;
+        // after sending `amount` out, at least TON_RESERVE must remain.
+        assert (contract.getOriginalBalance() - amount >= TON_RESERVE) throw E_TON_RESERVE;
+        val msg = createMessage({
+            bounce: BounceMode.Only256BitsOfBody,
+            value: amount,
+            dest: s.owner,
+        });
+        msg.send(SEND_MODE_REGULAR);
         return;
     }
 

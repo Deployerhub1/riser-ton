@@ -33,6 +33,8 @@ export const OPCODES = {
   Withdraw: 0x52495304,
   Play: 0x52495305,
   Reclaim: 0x52495306,
+  OwnerWithdrawBank: 0x52495307,
+  OwnerWithdrawTon: 0x52495308,
   /** Forward payload tag inside a jetton transfer that deposits into the vault. */
   Deposit: 0x52495344,
   /** Forward payload tag inside a jetton transfer that funds the house bank. */

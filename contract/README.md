@@ -50,6 +50,8 @@ Attach more than 0.3 TON and the excess goes to Fortuna, so attach exactly
 | `0x52495304` | Withdraw | player | `{amount:coins}` vault → jettons to sender |
 | `0x52495305` | Play | player, ≥0.3 TON attached | `{game:uint8, choice:uint16, stake:coins, picks:uint64}` |
 | `0x52495306` | Reclaim | player, after deadline | `{queryId:uint64}` refund a stuck stake |
+| `0x52495307` | OwnerWithdrawBank | owner | `{amount:coins}` bank jettons → owner; amount must be ≤ bank − reserved, so pending payouts are never touched |
+| `0x52495308` | OwnerWithdrawTon | owner | `{amount:coins}` house TON → owner; at least 0.1 TON always stays in the house for gas/storage/VRF callbacks |
 | `0x0f8a7ea5` | JettonTransfer (outbound) | house → house jetton wallet | withdraw payout / dead-wallet burn |
 | `0x30` / `0x50` | RequestRandomness / VrfCallback | house ↔ Fortuna | see above |
 
