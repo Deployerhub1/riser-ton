@@ -87,7 +87,7 @@ export function Shell({ children }: { children: ReactNode }) {
             <span className="brand-mark" aria-hidden="true">
               C
             </span>
-            Covenant
+            <span className="brand-mini-name">Covenant</span>
           </Link>
           <span className="net-chip" aria-label={`TON ${NETWORK}`}>
             <span className="dot" aria-hidden="true" />

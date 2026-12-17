@@ -53,9 +53,53 @@ function Page() {
   );
 }
 
+/**
+ * Keeper (the rebranded Tonkeeper) extension builds inject their TON Connect
+ * bridge under different window keys: older builds use `window.tonkeeper`,
+ * newer Keeper builds use `window.keeper`. The public wallets registry only
+ * lists the `tonkeeper` key, so a Keeper extension that injects `keeper`
+ * is never detected as installed and the modal falls back to the desktop
+ * deeplink, which spins forever. Register Keeper explicitly under BOTH js
+ * bridge keys (same registry metadata, same SSE bridge for the mobile QR /
+ * universal-link flow) so whichever key the extension injects, the modal
+ * sees it and connects through the extension. Every other wallet from the
+ * registry stays available untouched.
+ */
+const keeperWallet = (appName: string, jsBridgeKey: string) => ({
+  name: "Keeper",
+  appName,
+  imageUrl: "https://config.ton.org/assets/tonkeeper.png",
+  tondns: "tonkeeper.ton",
+  aboutUrl: "https://tonkeeper.com",
+  universalLink: "https://app.tonkeeper.com/ton-connect",
+  deepLink: "tonkeeper-tc://",
+  bridgeUrl: "https://bridge.tonapi.io/bridge",
+  jsBridgeKey,
+  platforms: ["ios", "android", "chrome", "firefox", "macos", "windows", "linux"] as (
+    | "ios"
+    | "android"
+    | "chrome"
+    | "firefox"
+    | "macos"
+    | "windows"
+    | "linux"
+  )[],
+  features: [
+    { name: "SendTransaction" as const, maxMessages: 255, extraCurrencySupported: true },
+    { name: "SignData" as const, types: ["text", "binary", "cell"] as ("text" | "binary" | "cell")[] },
+  ],
+});
+
+const walletsListConfiguration = {
+  includeWallets: [keeperWallet("keeper", "keeper"), keeperWallet("tonkeeper", "tonkeeper")],
+};
+
 function App() {
   return (
-    <TonConnectUIProvider manifestUrl={`${window.location.origin}/tonconnect-manifest.json`}>
+    <TonConnectUIProvider
+      manifestUrl={`${window.location.origin}/tonconnect-manifest.json`}
+      walletsListConfiguration={walletsListConfiguration}
+    >
       <TonConnectBridge />
       <Shell>
         <Page />

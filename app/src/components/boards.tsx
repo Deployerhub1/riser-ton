@@ -551,7 +551,7 @@ function KenoGrid({
   locked: boolean;
 }) {
   return (
-    <div className="grid w-full max-w-md grid-cols-8 gap-1">
+    <div className="grid w-full max-w-md grid-cols-5 gap-1.5 sm:grid-cols-8 sm:gap-1">
       {Array.from({ length: 40 }, (_, i) => i + 1).map((n) => {
         const picked = picks.includes(n);
         const drawn = draw?.includes(n);

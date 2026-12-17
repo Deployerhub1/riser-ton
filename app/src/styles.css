@@ -748,6 +748,7 @@
     color: #e9dfc4;
     font-size: 13.5px;
     line-height: 1.6;
+    overflow-wrap: anywhere;
     animation: rise 0.35s ease both;
   }
 
@@ -917,6 +918,7 @@
 
   .lobby-foot {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
@@ -1047,6 +1049,9 @@
 
   .stage-num {
     position: relative;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    text-align: center;
     color: #dcffa6;
     font-family: "DM Mono", ui-monospace, monospace;
     font-size: clamp(24px, 3.4vw, 38px);
@@ -1419,6 +1424,7 @@
 
   .back-link {
     display: inline-flex;
+    min-height: 44px;
     align-items: center;
     gap: 7px;
     color: #9db3a4;
@@ -1475,7 +1481,72 @@
   }
 
   .topbar {
-    padding: 10px 16px;
+    gap: 8px;
+    padding: 10px 14px;
+  }
+
+  .brand-mini {
+    min-height: 44px;
+    flex-shrink: 0;
+  }
+
+  /* 16px stops iOS Safari zooming the page when a stake field is tapped */
+  .field {
+    height: 48px;
+    font-size: 16px;
+  }
+
+  .pill,
+  .ghost {
+    min-height: 48px;
+  }
+
+  .pick {
+    min-height: 44px;
+  }
+
+  .keno {
+    min-height: 44px;
+    font-size: 13px;
+  }
+
+  .lede {
+    font-size: 15px;
+  }
+
+  .section-note,
+  .lobby-line,
+  .side-rail li {
+    font-size: 13.5px;
+  }
+
+  .controls p,
+  .panel p.text-xs,
+  .side-rail p {
+    font-size: 13px;
+    line-height: 1.65;
+  }
+
+  .chip {
+    white-space: normal;
+  }
+
+  .wallet-chip {
+    min-height: 44px;
+  }
+
+  .wallet-chip button {
+    min-height: 36px;
+  }
+
+  .site-foot a {
+    display: inline-flex;
+    min-height: 44px;
+    align-items: center;
+  }
+
+  .rail-foot a {
+    padding: 2px 0;
   }
 
   .net-chip {
@@ -1483,7 +1554,7 @@
   }
 
   .page {
-    padding: 24px 16px 104px;
+    padding: 22px 16px 34px;
   }
 
   .notice {
@@ -1491,7 +1562,7 @@
   }
 
   .site-foot {
-    padding: 20px 16px 108px;
+    padding: 20px 16px calc(112px + env(safe-area-inset-bottom));
   }
 
   .lobby {
@@ -1548,7 +1619,9 @@
 
   .bottom-nav a {
     display: flex;
+    min-height: 52px;
     flex: 1;
+    justify-content: center;
     flex-direction: column;
     align-items: center;
     gap: 3px;
@@ -1577,14 +1650,112 @@
 }
 
 @media (max-width: 480px) {
+  /* wordmark drops on small phones so Connect / the wallet chip never squeezes off-screen */
+  .brand-mini-name {
+    display: none;
+  }
+
   .wallet-chip {
+    gap: 7px;
     padding-left: 12px;
     font-size: 11.5px;
   }
 
+  .wallet-chip button {
+    padding: 0 10px;
+  }
+
   .pill,
   .ghost {
-    padding: 0 17px;
+    padding: 0 16px;
+    font-size: 13px;
+  }
+
+  .page-title {
+    font-size: 34px;
+  }
+
+  .hero {
+    border-radius: 22px;
+    padding: 24px 20px;
+  }
+
+  .hero .page-title {
+    font-size: 38px;
+  }
+
+  .hero-chips {
+    margin-top: 18px;
+  }
+
+  .panel,
+  .felt-card,
+  .controls,
+  .side-rail {
+    border-radius: 18px;
+  }
+
+  .felt-card {
+    padding: 16px 14px;
+  }
+
+  .controls {
+    padding: 16px 14px;
+  }
+
+  /* blackjack / hold'em action buttons share the row evenly */
+  .controls .flex.flex-wrap > .pill,
+  .controls .flex.flex-wrap > .ghost {
+    flex: 1 1 40%;
+  }
+
+  .lotto {
+    padding: 22px 20px;
+  }
+
+  .lotto-mark {
+    width: 88px;
+    height: 88px;
+    font-size: 34px;
+  }
+
+  .die {
+    width: 68px;
+    height: 68px;
+    padding: 9px;
+  }
+
+  .machine {
+    gap: 7px;
+    padding: 10px;
+  }
+
+  .reel {
+    width: 56px;
+    height: 78px;
+    font-size: 25px;
+  }
+
+  .card-face {
+    width: 34px;
+    height: 48px;
+    font-size: 11px;
+  }
+
+  .bucket {
+    height: 34px;
+  }
+
+  .figure-value {
+    font-size: 18px;
+  }
+
+  .lobby-art {
+    height: 96px;
+  }
+
+  .lobby-mark {
+    font-size: 40px;
   }
 
   .stage {
@@ -1610,4 +1781,13 @@
   html {
     scroll-behavior: auto;
   }
+}
+
+/* TON Connect modal/notifications live outside the app shell */
+#tc-widget-root {
+  max-width: 100vw;
+}
+
+#tc-widget-root img {
+  max-width: 100%;
 }
