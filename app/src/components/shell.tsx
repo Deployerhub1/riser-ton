@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { EXPLORER, HOUSE_ADDRESS, NETWORK, sameAddress } from "@/lib/chain";
 import { useFloor } from "@/lib/floor-store";
 import { cn, shortAddr } from "@/lib/utils";
+import { keeperPresentOnPage, scanInjectedWallets } from "@/lib/wallet-detect";
 
 const links = [
   { to: "/", label: "Floor", glyph: "♠", exact: true },
@@ -20,6 +21,27 @@ export function Shell({ children }: { children: ReactNode }) {
   const connect = useFloor((s) => s.connect);
   const disconnect = useFloor((s) => s.disconnect);
   const [open, setOpen] = useState(false);
+  // null = still looking; otherwise the wallet names found on this page.
+  const [extensions, setExtensions] = useState<string[] | null>(null);
+
+  useEffect(() => {
+    if (account) return;
+    let alive = true;
+    const scan = () => {
+      if (!alive) return;
+      const names = [...new Set(scanInjectedWallets().map((w) => w.name))];
+      if (names.length === 0 && keeperPresentOnPage()) names.push("Keeper");
+      setExtensions(names);
+    };
+    // Extensions inject at document start, but some arrive a beat late, and
+    // the "not detected" message should not flash before they have had a
+    // fair chance — first verdict after a short grace period, then re-check.
+    const timers = [900, 2500, 6000].map((ms) => window.setTimeout(scan, ms));
+    return () => {
+      alive = false;
+      timers.forEach((t) => window.clearTimeout(t));
+    };
+  }, [account]);
   const isOwner = sameAddress(account, owner);
   const items = isOwner
     ? [...links, { to: "/house" as const, label: "House", glyph: "⌂", exact: false }]
@@ -115,6 +137,14 @@ export function Shell({ children }: { children: ReactNode }) {
             <NavLink key={item.to} {...item} index={i + 1} path={path} />
           ))}
         </div>
+
+        {!account && extensions !== null ? (
+          <p className={cn("notice", extensions.length > 0 ? "ok" : "info")} role="status">
+            {extensions.length > 0
+              ? `${extensions.join(" and ")} extension detected on this page — tap Connect wallet and pick ${extensions[0]}.`
+              : "No TON wallet extension detected on this page. If Keeper is installed, allow it on all sites in your browser's extension settings, then refresh this page — or tap Connect wallet and connect by phone QR instead."}
+          </p>
+        ) : null}
 
         {notice.text ? (
           <p className={cn("notice", notice.tone)} role="status">

@@ -20,18 +20,23 @@ export function TablePage({ id }: { id: string }) {
 
   return (
     <div className="grid gap-6">
-      <div>
-        <Link to="/" className="back-link">
-          ← The floor
-        </Link>
-        <h1 className="page-title">{table.name}</h1>
-        <p className="lede">{table.line}</p>
-        <div className="hero-chips" style={{ marginTop: 18 }}>
-          <span className="chip gold">
-            {table.min} – {table.max} RISER
-          </span>
-          <span className="chip">Wagers from your vault</span>
-          <span className="chip">Wins return to your vault</span>
+      <div className="table-head">
+        <div className="table-head-main">
+          <Link to="/" className="back-link">
+            ← The floor
+          </Link>
+          <h1 className="page-title">{table.name}</h1>
+          <p className="lede">{table.line}</p>
+          <div className="hero-chips" style={{ marginTop: 18 }}>
+            <span className="chip gold">
+              {table.min} – {table.max} RISER
+            </span>
+            <span className="chip">Wagers from your vault</span>
+            <span className="chip">Wins return to your vault</span>
+          </div>
+        </div>
+        <div className="table-orb" aria-hidden="true">
+          {table.mark}
         </div>
       </div>
       <Board table={table} />

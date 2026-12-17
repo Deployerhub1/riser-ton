@@ -1,7 +1,8 @@
 import { StrictMode, useEffect } from "react";
 import { createRoot } from "react-dom/client";
-import { TonConnectUIProvider, useTonConnectUI } from "@tonconnect/ui-react";
+import { enableQaMode, TonConnectUIProvider, useTonConnectUI } from "@tonconnect/ui-react";
 import { Shell } from "@/components/shell";
+import { scanInjectedWallets } from "@/lib/wallet-detect";
 import { registerTonConnectUI, useFloor } from "@/lib/floor-store";
 import { Link, usePath } from "@/lib/router";
 import { Chapel } from "@/pages/Chapel";
@@ -90,8 +91,33 @@ const keeperWallet = (appName: string, jsBridgeKey: string) => ({
   ],
 });
 
+/**
+ * Two more safety nets, because the modal saying "Seems you don't have
+ * installed Keeper browser extension" while Keeper sits right there in the
+ * toolbar is exactly the failure Ibrahim hit:
+ *
+ * 1. QA mode. Since @tonconnect/sdk 3.3, an injected bridge whose key is not
+ *    in the public wallets registry is ignored unless QA mode is on. Keeper
+ *    builds have injected under keys the registry does not list, so turn it
+ *    on before the provider mounts and any injected TON Connect bridge on
+ *    the page becomes connectable. (If the browser only allows Keeper
+ *    "when clicked", nothing is injected at all — the shell's status line
+ *    explains that case in plain words.)
+ * 2. Startup scan. Extensions inject at document start, so scan window now
+ *    and register any bridge found under an unexpected key explicitly.
+ */
+enableQaMode();
+
+const detectedAtStartup = scanInjectedWallets().filter(
+  (w) => w.key !== "keeper" && w.key !== "tonkeeper",
+);
+
 const walletsListConfiguration = {
-  includeWallets: [keeperWallet("keeper", "keeper"), keeperWallet("tonkeeper", "tonkeeper")],
+  includeWallets: [
+    keeperWallet("keeper", "keeper"),
+    keeperWallet("tonkeeper", "tonkeeper"),
+    ...detectedAtStartup.map((w) => ({ ...keeperWallet(w.key, w.key), name: w.name })),
+  ],
 };
 
 function App() {

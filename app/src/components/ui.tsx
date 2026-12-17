@@ -31,7 +31,13 @@ export function Figure({
   return (
     <div className="figure">
       <div className="figure-label">{label}</div>
-      <div className={cn("figure-value", tone === "gain" && "text-lime", tone === "loss" && "text-loss")}>
+      <div
+        className={cn(
+          "figure-value",
+          tone === "gain" && "text-lime is-gain",
+          tone === "loss" && "text-loss is-loss",
+        )}
+      >
         {value}
       </div>
       {hint ? <div className="figure-hint">{hint}</div> : null}

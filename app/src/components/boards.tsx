@@ -310,7 +310,7 @@ export function Board({ table }: { table: TableDef }) {
               {status}
             </span>
           </div>
-          <div className="stage">
+          <div className={cn("stage", show && `is-${show.tone}`, dealing && "is-dealing")}>
             {table.id === "roulette" && <Wheel pocket={show?.pocket} spinning={dealing} />}
             {table.id === "dice" && (
               <div className="flex gap-3">
@@ -332,7 +332,7 @@ export function Board({ table }: { table: TableDef }) {
             {table.id === "hilo" && <CardRow cards={show?.cards ?? (dealing ? [] : [])} />}
             {table.id === "holdem" && <CardRow cards={show?.cards ?? hole ?? []} dealer={show?.dealer} board={show?.board ?? flop ?? []} labels={["You", "Dealer"]} />}
             {table.id === "heads-up" && <CardRow cards={show?.cards ?? []} other={show?.other} board={show?.board} labels={["Host", "Seat"]} />}
-            <div className="text-center">
+            <div className="stage-result text-center" key={show ? `${show.tone}-${show.result}-${show.payout}` : phase}>
               <div className={cn("stage-num", show && `is-${show.tone}`)}>{show ? show.result : phase === "live" ? "Open" : "—"}</div>
               <div className="stage-label">{show ? (show.tone === "gain" ? "Win" : show.tone === "loss" ? "Loss" : "Push") : phase === "dealing" ? "Dealing" : "No result"}</div>
             </div>

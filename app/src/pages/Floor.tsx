@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import { Link } from "@/lib/router";
 import { tables } from "@/data/tables";
 import { explorerAddressUrl, FORTUNA_ADDRESS, NETWORK } from "@/lib/chain";
@@ -35,6 +36,7 @@ export function Floor() {
           settled on TON with randomness from Fortuna, and every loss is split in the open: bank,
           burn, stakers, buyback.
         </p>
+        <div className="hero-rule" aria-hidden="true" />
         <div className="hero-chips">
           <span className="chip">
             <span className="dot" aria-hidden="true" />
@@ -48,9 +50,46 @@ export function Floor() {
           <span className="chip">Fortuna VRF randomness</span>
           <span className="chip">TON is gas · RISER is value</span>
         </div>
+        <div className="split-bar">
+          <p className="split-bar-label">
+            <span>Every loss, split in the open</span>
+            <b>70 / 15 / 10 / 5</b>
+          </p>
+          <div className="split-track" aria-hidden="true">
+            <i />
+            <i />
+            <i />
+            <i />
+          </div>
+          <p className="split-legend">
+            <span>
+              <i aria-hidden="true" /> Bank <b>70%</b>
+            </span>
+            <span>
+              <i aria-hidden="true" /> Burn <b>15%</b>
+            </span>
+            <span>
+              <i aria-hidden="true" /> Stakers <b>10%</b>
+            </span>
+            <span>
+              <i aria-hidden="true" /> Buyback <b>5%</b>
+            </span>
+          </p>
+        </div>
+        <div className="hero-suits" aria-hidden="true">
+          <span>♠</span>
+          <span>♥</span>
+          <span>♦</span>
+          <span>♣</span>
+          <span>♠</span>
+        </div>
       </section>
 
-      <Panel>
+      <Panel className="stats-panel">
+        <div className="stats-head">
+          <p className="eyebrow">The house, in the open</p>
+          <span className="stats-head-note">Bank · Burn · Stakers · Buyback</span>
+        </div>
         <div className="grid grid-cols-2 gap-x-5 gap-y-6 sm:grid-cols-4">
           <Figure label="Bank" value={show(houseRead, bank)} hint={houseRead === "live" && bank === "0" ? "Empty" : "RISER"} />
           <Figure label="Burned" value={show(houseRead, burned)} hint="RISER" />
@@ -78,6 +117,9 @@ export function Floor() {
           <div>
             <p className="eyebrow">Take a seat</p>
             <h2 className="section-title">The tables</h2>
+            <span className="count-chip">
+              <b>12</b> tables · <b>7</b> settle on TON · <b>5</b> on this device
+            </span>
           </div>
           <p className="section-note">
             Tables marked <span className="text-lime">On TON</span> settle through Fortuna once the
@@ -90,7 +132,7 @@ export function Floor() {
           {tables.map((table, i) => {
             const onTon = ON_TON.has(table.id);
             return (
-              <li key={table.id}>
+              <li key={table.id} style={{ "--i": i } as CSSProperties}>
                 <Link to={`/table/${table.id}`} className="lobby-card">
                   <div className="lobby-art">
                     <span className="lobby-num">{String(i + 1).padStart(2, "0")}</span>
