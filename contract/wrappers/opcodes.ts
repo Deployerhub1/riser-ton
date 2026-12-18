@@ -7,7 +7,7 @@ export const OP = {
   VrfCallback: 0x00000050, //       Fortuna -> house {queryId:uint64, beta:uint256}
 
   // House ops (pinned with the frontend)
-  SetToken: 0x52495301, //            {token:address}   owner, once
+  SetToken: 0x52495301, //            {token:address}   owner; correctable until wallet set (v2)
   SetHouseJettonWallet: 0x52495302, //{wallet:address}  owner, once, after SetToken
   SetDeadWallet: 0x52495303, //       {dead:address}    owner
   Withdraw: 0x52495304, //            {amount:coins}

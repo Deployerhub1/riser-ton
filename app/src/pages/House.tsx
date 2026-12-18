@@ -10,7 +10,14 @@ import {
   sameAddress,
 } from "@/lib/chain";
 import { houseDeployFor } from "@/lib/deploy-house";
-import { formatUnits, jettonWalletOf, parseUnits, useFloor } from "@/lib/floor-store";
+import {
+  formatUnits,
+  jettonWalletOf,
+  parseUnits,
+  useFloor,
+  validateJettonMaster,
+  type JettonInfo,
+} from "@/lib/floor-store";
 import { readAccount } from "@/lib/reads";
 import { testJettonDeployFor } from "@/lib/test-jetton";
 import { shortAddr } from "@/lib/utils";
@@ -407,6 +414,9 @@ export function HousePage() {
   const withdrawHouseTon = useFloor((s) => s.withdrawHouseTon);
   const refresh = useFloor((s) => s.refresh);
   const [tokenInput, setTokenInput] = useState("");
+  const [tokenCheck, setTokenCheck] = useState<{ address: string; info: JettonInfo } | null>(null);
+  const [tokenNote, setTokenNote] = useState("");
+  const [checkingToken, setCheckingToken] = useState(false);
   const [deadInput, setDeadInput] = useState("");
   const [walletInput, setWalletInput] = useState("");
   const [walletNote, setWalletNote] = useState("");
@@ -430,6 +440,40 @@ export function HousePage() {
       : null;
   const tokenSet = Boolean(token);
   const walletSet = Boolean(houseJettonWallet);
+  // Prefill with the test RISER this site created, so the owner never
+  // has to paste (or mispaste) the token address on testnet.
+  const testJetton = useMemo(
+    () => (NETWORK === "testnet" && account ? testJettonDeployFor(account) : null),
+    [account],
+  );
+  useEffect(() => {
+    if (!walletSet && testJetton && !tokenInput) setTokenInput(testJetton.address);
+    // Only the first prefill; never overwrite what the owner typed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [testJetton, walletSet]);
+
+  async function checkThenSetToken() {
+    const candidate = tokenInput.trim();
+    if (!candidate || checkingToken) return;
+    if (tokenCheck && tokenCheck.address === candidate) {
+      setTokenCheck(null);
+      setTokenNote("");
+      await setToken(candidate);
+      return;
+    }
+    setCheckingToken(true);
+    setTokenNote("Checking that address really is a jetton token…");
+    try {
+      const info = await validateJettonMaster(candidate);
+      setTokenCheck({ address: candidate, info });
+      setTokenNote("");
+    } catch (error) {
+      setTokenCheck(null);
+      setTokenNote(error instanceof Error ? error.message : "That address could not be checked.");
+    } finally {
+      setCheckingToken(false);
+    }
+  }
 
   async function findHouseWallet() {
     if (!token || !HOUSE_ADDRESS) {
@@ -555,28 +599,58 @@ export function HousePage() {
         ) : null}
       </Panel>
 
-      {NETWORK === "testnet" && !tokenSet ? <TestJettonPanel /> : null}
+      {NETWORK === "testnet" && !walletSet ? <TestJettonPanel /> : null}
 
       <Panel>
         <h2 className="panel-title">RISER address</h2>
         <p className="mt-2 text-xs text-muted">
-          {tokenSet ? `Already set to ${token}. It cannot be replaced.` : "Paste the Jetton token address. This can be set once."}
+          {walletSet
+            ? `Set to ${token}. The house jetton wallet is set, so the token is locked forever.`
+            : tokenSet
+              ? `Currently set to ${token}. Until the house jetton wallet is set and money moves, a wrong token can still be corrected below.`
+              : "Paste the Jetton token address — the jetton master, not your wallet. The site checks it really is a jetton before anything is sent."}
         </p>
         <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
           <label className="grid flex-1 gap-1">
             <span className="label">Token</span>
             <Field
               value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
+              onChange={(e) => {
+                setTokenInput(e.target.value);
+                setTokenCheck(null);
+                setTokenNote("");
+              }}
               placeholder="Paste the full TON address"
-              disabled={tokenSet}
+              disabled={walletSet}
               aria-label="RISER token address"
             />
           </label>
-          <Pill disabled={tokenSet || !tokenInput} onClick={() => void setToken(tokenInput.trim())}>
-            Set token
+          <Pill
+            disabled={walletSet || !tokenInput || checkingToken}
+            onClick={() => void checkThenSetToken()}
+          >
+            {checkingToken
+              ? "Checking…"
+              : tokenCheck
+                ? "Confirm — set this token"
+                : tokenSet
+                  ? "Check and correct token"
+                  : "Check token"}
           </Pill>
         </div>
+        {tokenCheck ? (
+          <p className="mt-3 text-xs text-muted">
+            That address answers as a jetton:{" "}
+            <b>
+              {tokenCheck.info.name ?? "unnamed"}
+              {tokenCheck.info.symbol ? ` (${tokenCheck.info.symbol})` : ""}
+            </b>
+            , {tokenCheck.info.decimals ?? "unknown"} decimals, supply{" "}
+            {formatUnits(tokenCheck.info.totalSupply)}. If that is the RISER you mean, tap
+            Confirm. It locks forever once the house jetton wallet is set.
+          </p>
+        ) : null}
+        {tokenNote ? <p className="mt-3 text-xs text-loss">{tokenNote}</p> : null}
       </Panel>
 
       <Panel>

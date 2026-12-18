@@ -3,8 +3,14 @@ tolk 1.5
 // CovenantHouse — Covenant Floor (Riser) on TON.
 //
 // Port of the RISE CovenantHouse.sol vault/bank house to TON:
-//   - game token is a Jetton (TEP-74), set once by the owner (placeholder
-//     until the real RISER jetton launches, exactly like the EVM version)
+//   - game token is a Jetton (TEP-74), set by the owner (placeholder
+//     until the real RISER jetton launches, exactly like the EVM version).
+//     v2 guardrails: token/wallet can never be the owner, the house or
+//     Fortuna, and the token can be CORRECTED while the house jetton
+//     wallet is not set yet and no money has moved (bank == 0, nonce == 0;
+//     vault deposits are impossible before the wallet is set). Once the
+//     house jetton wallet is set, the token is locked forever. (v1 locked
+//     a mistaken owner-address token forever; that house was abandoned.)
 //   - randomness via Fortuna, TON's threshold-BLS VRF. The Fortuna address
 //     is pinned at deploy; there is deliberately no SetFortuna.
 //   - players hold an internal vault balance (raw jetton units, 9 decimals
@@ -42,6 +48,7 @@ const E_ZERO_AMOUNT:      int = 114;
 const E_TOKEN_FIRST:      int = 115;
 const E_RESERVED:         int = 116;   // bank amount is reserved for pending payouts
 const E_TON_RESERVE:      int = 117;   // would dip into the house TON reserve
+const E_BAD_ADDRESS:      int = 118;   // token/wallet is owner, house, Fortuna or token itself
 
 // ===== Constants =====
 // Raw jetton units, 9 decimals assumed (1 token = 1_000_000_000).
@@ -589,10 +596,19 @@ fun onInternalMessage(in: InMessage) {
     }
 
     // --- Owner admin ---
-    if (op == 0x52495301) {                           // SetToken, once
+    if (op == 0x52495301) {                           // SetToken (correctable pre-wallet)
         assert (sender == s.owner) throw E_NOT_OWNER;
-        assert (!cfg.tokenSet) throw E_ALREADY_SET;
-        cfg.jettonMaster = body.loadAddress();
+        val token = body.loadAddress();
+        assert (token != s.owner && token != contract.getAddress()
+            && token != s.fortuna) throw E_BAD_ADDRESS;
+        if (cfg.tokenSet) {
+            // Correction window only: wallet not set, no bank, no plays.
+            // Vault deposits cannot exist yet (notifications require the
+            // wallet), so nothing is denominated in the old token.
+            assert (!cfg.walletSet && cnt.bank == 0 && cnt.nonce == 0
+                && cnt.reserved == 0) throw E_ALREADY_SET;
+        }
+        cfg.jettonMaster = token;
         cfg.tokenSet = true;
         s.config = cfg.toCell();
         s.counters = cnt.toCell();
@@ -604,7 +620,13 @@ fun onInternalMessage(in: InMessage) {
         assert (sender == s.owner) throw E_NOT_OWNER;
         assert (cfg.tokenSet) throw E_TOKEN_FIRST;
         assert (!cfg.walletSet) throw E_ALREADY_SET;
-        cfg.houseJettonWallet = body.loadAddress();
+        val wallet = body.loadAddress();
+        // Once-only (deposits can land immediately after, so no safe
+        // correction window) — reject every obviously-wrong address.
+        assert (wallet != s.owner && wallet != contract.getAddress()
+            && wallet != cfg.jettonMaster && wallet != s.fortuna)
+            throw E_BAD_ADDRESS;
+        cfg.houseJettonWallet = wallet;
         cfg.walletSet = true;
         s.config = cfg.toCell();
         s.counters = cnt.toCell();

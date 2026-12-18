@@ -18,8 +18,22 @@ import { NETWORK } from "@/lib/chain";
 
 export type StackValue =
   | { kind: "int"; value: bigint }
-  | { kind: "address"; value: Address | null }
+  // `cell` keeps the raw cell: jetton metadata lives in a content cell
+  // that is not an address, and validation needs to read it.
+  | { kind: "address"; value: Address | null; cell: Cell | null }
   | { kind: "null" };
+
+/**
+ * Stack integers arrive as hex strings, and TVM booleans are -1, which
+ * both APIs render as "-0x1". BigInt("-0x1") throws — that one throw
+ * killed every houseData read (tokenSet=true) and the desk showed
+ * "reading failed" for a live house. Parse the sign separately.
+ */
+export function parseStackInt(raw: unknown): bigint {
+  const text = String(raw).trim();
+  if (/^-0x/i.test(text)) return -BigInt(`0x${text.slice(3)}`);
+  return BigInt(text);
+}
 
 export type AccountState = "active" | "uninitialized" | "nonexist" | "frozen";
 
@@ -68,17 +82,18 @@ function cellToAddress(cell: Cell): Address | null {
   }
 }
 
-function parseToncenterStack(raw: unknown): StackValue[] {
+export function parseToncenterStack(raw: unknown): StackValue[] {
   if (!Array.isArray(raw)) throw new Error("The reader answered in a shape we do not know.");
   const out: StackValue[] = [];
   for (const entry of raw) {
     if (!Array.isArray(entry) || entry.length < 2) continue;
     const [type, value] = entry as [string, unknown];
     if (type === "num") {
-      out.push({ kind: "int", value: BigInt(value as string) });
+      out.push({ kind: "int", value: parseStackInt(value) });
     } else if (type === "cell" || type === "slice") {
       const bytes = (value as { bytes?: string })?.bytes;
-      out.push({ kind: "address", value: bytes ? cellToAddress(Cell.fromBase64(bytes)) : null });
+      const cell = bytes ? Cell.fromBase64(bytes) : null;
+      out.push({ kind: "address", value: cell ? cellToAddress(cell) : null, cell });
     } else if (type === "list" || type === "tuple") {
       const elements = (value as { elements?: unknown })?.elements;
       // An empty list is how toncenter renders a null address.
@@ -91,17 +106,19 @@ function parseToncenterStack(raw: unknown): StackValue[] {
   return out;
 }
 
-function parseTonapiStack(raw: unknown): StackValue[] {
+export function parseTonapiStack(raw: unknown): StackValue[] {
   if (!Array.isArray(raw)) throw new Error("The reader answered in a shape we do not know.");
   const out: StackValue[] = [];
   for (const entry of raw) {
     const item = entry as { type?: string; num?: string; cell?: string; slice?: string; tuple?: unknown };
     if (item.type === "num" && item.num != null) {
-      out.push({ kind: "int", value: BigInt(item.num) });
+      out.push({ kind: "int", value: parseStackInt(item.num) });
     } else if (item.type === "cell" && item.cell) {
-      out.push({ kind: "address", value: cellToAddress(Cell.fromHex(item.cell)) });
+      const cell = Cell.fromHex(item.cell);
+      out.push({ kind: "address", value: cellToAddress(cell), cell });
     } else if (item.type === "slice" && item.slice) {
-      out.push({ kind: "address", value: cellToAddress(Cell.fromHex(item.slice)) });
+      const cell = Cell.fromHex(item.slice);
+      out.push({ kind: "address", value: cellToAddress(cell), cell });
     } else if (item.type === "tuple") {
       out.push(...parseTonapiStack(item.tuple));
     } else if (item.type === "null") {

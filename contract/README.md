@@ -3,8 +3,8 @@
 Tolk port of the RISE `CovenantHouse.sol` house: players hold a vault balance
 of the game token, stake from the vault against the house bank, and every
 game is settled by verifiable randomness. On TON the game token is a Jetton
-(TEP-74, placeholder until the real RISER jetton launches — set once, like
-the EVM version) and randomness comes from **Fortuna**, TON's threshold-BLS
+(TEP-74, placeholder until the real RISER jetton launches, like the EVM
+version) and randomness comes from **Fortuna**, TON's threshold-BLS
 VRF. The Fortuna address is pinned at deploy; there is no `SetFortuna`.
 
 ```
@@ -43,8 +43,8 @@ Attach more than 0.3 TON and the excess goes to Fortuna, so attach exactly
 
 | Opcode | Message | Who | Body |
 |---|---|---|---|
-| `0x52495301` | SetToken | owner, once | `{token:address}` jetton master |
-| `0x52495302` | SetHouseJettonWallet | owner, once, after SetToken | `{wallet:address}` house's jetton wallet (read `get_wallet_address(house)` from the master off-chain first) |
+| `0x52495301` | SetToken | owner; correctable until wallet set | `{token:address}` jetton master — rejects owner/house/Fortuna (error 118); owner may correct it while `houseJettonWallet` is unset and bank/nonce/reserved are 0; locked forever once the wallet is set |
+| `0x52495302` | SetHouseJettonWallet | owner, once, after SetToken | `{wallet:address}` house's jetton wallet (read `get_wallet_address(house)` from the master off-chain first) — rejects owner/house/token/Fortuna (error 118); setting it locks the token |
 | `0x52495303` | SetDeadWallet | owner | `{dead:address}` burn destination for the 15% loss cut |
 | `0x7362d09c` | JettonTransferNotification | house jetton wallet only | TEP-74 `{queryId, amount, sender, forwardPayload}` — see tags below |
 | `0x52495304` | Withdraw | player | `{amount:coins}` vault → jettons to sender |
@@ -141,7 +141,8 @@ OWNER_ADDRESS=UQ... NETWORK=testnet node scripts/deploy.mjs   # prints address +
 1. From the owner wallet, send ≥ 0.5 TON to the printed house address with
    the StateInit attached (Blueprint/Tonkeeper flow). Empty body is fine.
 2. Verify `owner()` and `fortuna()` getters.
-3. `SetToken` with the RISER jetton master (once — get this right).
+3. `SetToken` with the RISER jetton master. A mistake can still be
+   corrected until step 4; after that the token is locked forever.
 4. Read `get_wallet_address(house)` from the master, `SetHouseJettonWallet`
    with it (once).
 5. `SetDeadWallet`, fund the bank (jetton transfer with "RISF" tag), keep a
@@ -165,6 +166,17 @@ OWNER_ADDRESS=UQ... NETWORK=testnet node scripts/deploy.mjs   # prints address +
   fee is not). Fortuna has no slashing at launch — fulfillment is
   incentive-driven.
 - Token decimals are assumed 9 and stake limits are raw-unit constants;
-  changing the jetton after `SetToken` is impossible by design (redeploy).
+  changing the jetton after `SetHouseJettonWallet` is impossible by design
+  (redeploy). Before that, the owner can correct a wrong token (v2).
+- **v1 testnet house abandoned** (`0QAGsPhBOciTuMhnejMXPmOF1LMwZpt6JtjE4bkJE84lncUA`,
+  code hash `038BA5AC…F915B7B`): the owner wallet address was set as the
+  token and v1 `SetToken` was once-only, so it can never take the real
+  jetton. v2 code hash `6F4290025753D18540D462814F403806E8D832C1BD7B1EE8EBD508521339F7DD`;
+  predicted v2 testnet house for owner `0QCV3K0pACeXF2KtrPRxVJ21ZHG2-zrCHWr51WpFdOZI7jK3`
+  is `0QDEPXQOWVXQcpMKCN8IDArpMDYoCkpTpWsXXRgiT6n2yUVk`. The old house holds
+  ~0.6 testnet TON; `OwnerWithdrawTon` exists on v1 too, but the site points
+  at one house via `VITE_HOUSE_ADDRESS`, so recovering it means temporarily
+  pointing the env back at the old house (or sending the opcode by hand) —
+  testnet TON, likely not worth it.
 - `stakerPot`/`buybackBalance` are accounting pots only — distribution/
   buyback execution is a separate, owner-run process.

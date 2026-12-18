@@ -64,7 +64,8 @@ Deploy steps (owner wallet required — this script sends nothing):
      Tonkeeper: use a dapp/Blueprint flow that accepts a StateInit).
      Empty body is fine; the house accepts plain top-ups.
   2. Verify getters: owner() == your wallet, fortuna() == pinned address.
-  3. SetToken (0x52495301) with the RISER jetton master address. Once only.
+  3. SetToken (0x52495301) with the RISER jetton master address.
+     Correctable until step 4, then locked forever (v2 guardrails).
   4. Read get_wallet_address(house) from the jetton master off-chain, then
      SetHouseJettonWallet (0x52495302) with that wallet address. Once only.
   5. SetDeadWallet (0x52495303), fund the bank with a jetton transfer to the

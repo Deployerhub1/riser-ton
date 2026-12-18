@@ -195,7 +195,7 @@ async function setup({ configure = true, dead = true, fundBank = 10_000_000n * T
   return ctx;
 }
 
-test('setToken/setHouseJettonWallet: owner-only, once, token first', async () => {
+test('setToken/setHouseJettonWallet: owner-only, token first, locked after wallet', async () => {
   const c = await setup({ configure: false });
   // wallet before token -> fail
   c.fails(await c.send(c.owner, toNano('0.05'),
@@ -205,11 +205,11 @@ test('setToken/setHouseJettonWallet: owner-only, once, token first', async () =>
     beginCell().storeUint(OP.SetToken, 32).storeAddress(c.tokenMaster.address).endCell()));
   c.ok(await c.send(c.owner, toNano('0.05'),
     beginCell().storeUint(OP.SetToken, 32).storeAddress(c.tokenMaster.address).endCell()));
-  // second setToken -> fail
-  c.fails(await c.send(c.owner, toNano('0.05'),
-    beginCell().storeUint(OP.SetToken, 32).storeAddress(c.deadWallet.address).endCell()));
   c.ok(await c.send(c.owner, toNano('0.05'),
     beginCell().storeUint(OP.SetHouseJettonWallet, 32).storeAddress(c.jettonWallet.address).endCell()));
+  // wallet set => token locked forever, wallet once-only
+  c.fails(await c.send(c.owner, toNano('0.05'),
+    beginCell().storeUint(OP.SetToken, 32).storeAddress(c.deadWallet.address).endCell()));
   c.fails(await c.send(c.owner, toNano('0.05'),
     beginCell().storeUint(OP.SetHouseJettonWallet, 32).storeAddress(c.deadWallet.address).endCell()));
   const s = await c.get('token');
@@ -218,6 +218,51 @@ test('setToken/setHouseJettonWallet: owner-only, once, token first', async () =>
   const hd = await c.get('houseData');
   assert.ok(hd.readAddressOpt().equals(c.owner.address));
   assert.ok(hd.readAddressOpt().equals(c.fortuna.address));
+});
+
+test('v2 guardrails: token/wallet reject owner, house, fortuna, token itself', async () => {
+  const c = await setup({ configure: false });
+  for (const bad of [c.owner.address, c.address, c.fortuna.address]) {
+    const res = await c.send(c.owner, toNano('0.05'),
+      beginCell().storeUint(OP.SetToken, 32).storeAddress(bad).endCell());
+    assert.equal(c.houseTx(res).description.computePhase.exitCode, 118, 'E_BAD_ADDRESS');
+  }
+  // the v1 accident (owner address as token) can no longer happen;
+  // a real token still sets fine afterwards
+  c.ok(await c.send(c.owner, toNano('0.05'),
+    beginCell().storeUint(OP.SetToken, 32).storeAddress(c.tokenMaster.address).endCell()));
+  for (const bad of [c.owner.address, c.address, c.fortuna.address, c.tokenMaster.address]) {
+    const res = await c.send(c.owner, toNano('0.05'),
+      beginCell().storeUint(OP.SetHouseJettonWallet, 32).storeAddress(bad).endCell());
+    assert.equal(c.houseTx(res).description.computePhase.exitCode, 118, 'E_BAD_ADDRESS');
+  }
+  c.ok(await c.send(c.owner, toNano('0.05'),
+    beginCell().storeUint(OP.SetHouseJettonWallet, 32).storeAddress(c.jettonWallet.address).endCell()));
+});
+
+test('v2 correction: wrong token fixable before wallet set, not after money moves', async () => {
+  const c = await setup({ configure: false });
+  const wrong = c.deadWallet.address; // some non-jetton address, set by mistake
+  c.ok(await c.send(c.owner, toNano('0.05'),
+    beginCell().storeUint(OP.SetToken, 32).storeAddress(wrong).endCell()));
+  // correct it while wallet unset, bank 0, nonce 0
+  c.ok(await c.send(c.owner, toNano('0.05'),
+    beginCell().storeUint(OP.SetToken, 32).storeAddress(c.tokenMaster.address).endCell()));
+  let s = await c.get('token');
+  assert.equal(s.readBoolean(), true);
+  assert.ok(s.readAddressOpt().equals(c.tokenMaster.address));
+  // correct again (still in the window), then set wallet => locked
+  c.ok(await c.send(c.owner, toNano('0.05'),
+    beginCell().storeUint(OP.SetToken, 32).storeAddress(wrong).endCell()));
+  c.ok(await c.send(c.owner, toNano('0.05'),
+    beginCell().storeUint(OP.SetToken, 32).storeAddress(c.tokenMaster.address).endCell()));
+  c.ok(await c.send(c.owner, toNano('0.05'),
+    beginCell().storeUint(OP.SetHouseJettonWallet, 32).storeAddress(c.jettonWallet.address).endCell()));
+  c.fails(await c.send(c.owner, toNano('0.05'),
+    beginCell().storeUint(OP.SetToken, 32).storeAddress(wrong).endCell()));
+  s = await c.get('token');
+  s.readBoolean();
+  assert.ok(s.readAddressOpt().equals(c.tokenMaster.address));
 });
 
 test('deposit via notification: raw/either tags, unknown payload, spoof rejected', async () => {

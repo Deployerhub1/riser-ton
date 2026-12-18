@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { Address, beginCell, type Cell } from "@ton/core";
+import { Address, beginCell, Dictionary, type Cell } from "@ton/core";
 import { readAccount, runGetter, stackAddresses, stackInts, type StackValue } from "@/lib/reads";
 import type { useTonConnectUI } from "@tonconnect/ui-react";
 import {
@@ -10,6 +10,8 @@ import {
   HOUSE_ADDRESS,
   NETWORK,
   OPCODES,
+  OWNER_ADDRESS,
+  sameAddress,
   parseAddress,
   picksMask,
   RISER_DECIMALS,
@@ -128,6 +130,84 @@ export async function jettonWalletOf(tokenMaster: string, owner: string): Promis
   if (!master || !ownerAddress) return null;
   const wallet = stackAddresses(await runGetter(master, "get_wallet_address", [ownerAddress]))[0];
   return wallet ? friendlyAddress(wallet) : null;
+}
+
+export type JettonInfo = {
+  name: string | null;
+  symbol: string | null;
+  decimals: number | null;
+  totalSupply: bigint;
+};
+
+// TEP-64 on-chain metadata keys are sha256(field name), precomputed
+// (same constants as test-jetton.ts).
+const META_KEYS = {
+  name: "82a3537ff0dbce7eec35d69edc3a189ee6f17d82f353a553f9aa96cb0be3ce89",
+  symbol: "b76a7ca153c24671658335bbd08946350ffc621fa1c516e7123095d4ffd5c581",
+  decimals: "ee80fd2f1e03480e2282363596ee752d7bb27f50776b95086a0279189675923e",
+} as const;
+
+function jettonMetadata(content: Cell | null): Partial<Record<keyof typeof META_KEYS, string>> {
+  const out: Partial<Record<keyof typeof META_KEYS, string>> = {};
+  if (!content) return out;
+  try {
+    const slice = content.beginParse();
+    if (slice.loadUint(8) !== 0) return out; // 0x01 = off-chain URI; not fetched
+    const dict = slice.loadDict(Dictionary.Keys.Buffer(32), Dictionary.Values.Cell());
+    for (const field of Object.keys(META_KEYS) as (keyof typeof META_KEYS)[]) {
+      const cell = dict.get(Buffer.from(META_KEYS[field], "hex"));
+      if (!cell) continue;
+      const value = cell.beginParse();
+      if (value.loadUint(8) !== 0) continue; // snake-format string prefix
+      out[field] = value.loadStringTail();
+    }
+  } catch {
+    /* unreadable metadata: caller still gets supply/decimals unknown */
+  }
+  return out;
+}
+
+/**
+ * Ask a candidate address if it really is a jetton master
+ * (get_jetton_data: totalSupply, mintable, admin, content, walletCode).
+ * Throws a plain-language error when it is not — this is what stops a
+ * wallet address being set as the token ever again.
+ */
+export async function validateJettonMaster(candidate: string): Promise<JettonInfo> {
+  const address = parseAddress(candidate);
+  if (!address) throw new Error("That is not a TON address. Paste the full RISER jetton address.");
+  let stack: StackValue[];
+  try {
+    stack = await runGetter(address, "get_jetton_data");
+  } catch {
+    throw new Error(
+      "That address did not answer as a jetton token. It looks like a wallet or another contract, not the RISER jetton master — nothing was sent.",
+    );
+  }
+  const supply = stack[0];
+  const content = stack[3];
+  if (stack.length < 5 || supply?.kind !== "int" || content?.kind !== "address") {
+    throw new Error(
+      "That address did not answer as a jetton token, so nothing was sent. Paste the RISER jetton master address.",
+    );
+  }
+  const meta = jettonMetadata(content.cell);
+  const decimals = meta.decimals != null && /^\d+$/.test(meta.decimals) ? Number(meta.decimals) : null;
+  if (decimals != null && decimals !== RISER_DECIMALS) {
+    throw new Error(
+      `That jetton has ${decimals} decimals, but the house is built for ${RISER_DECIMALS}. Nothing was sent.`,
+    );
+  }
+  return { name: meta.name ?? null, symbol: meta.symbol ?? null, decimals, totalSupply: supply.value };
+}
+
+/** Addresses that must never be set as token or house jetton wallet. */
+function forbiddenConfigAddress(candidate: Address, account: string | null): string | null {
+  if (sameAddress(candidate.toRawString(), account)) return "your own wallet";
+  if (sameAddress(candidate.toRawString(), OWNER_ADDRESS)) return "the owner wallet";
+  if (sameAddress(candidate.toRawString(), HOUSE_ADDRESS)) return "the house itself";
+  if (sameAddress(candidate.toRawString(), FORTUNA_ADDRESS)) return "the Fortuna VRF contract";
+  return null;
 }
 
 async function jettonBalance(wallet: string): Promise<bigint> {
@@ -449,6 +529,23 @@ export const useFloor = create<FloorState>((set, get) => ({
       set({ notice: { tone: "err", text: "That is not a TON address. Paste the full RISER jetton address." } });
       return;
     }
+    const forbidden = forbiddenConfigAddress(address, get().account);
+    if (forbidden) {
+      set({
+        notice: {
+          tone: "err",
+          text: `That is ${forbidden}, not the RISER jetton. Paste the jetton master address — nothing was sent.`,
+        },
+      });
+      return;
+    }
+    set({ notice: { tone: "pending", text: "Checking that address really is a jetton token…" } });
+    try {
+      await validateJettonMaster(token);
+    } catch (error) {
+      set({ notice: { tone: "err", text: failText(error) } });
+      return;
+    }
     await houseMessage(
       get,
       set,
@@ -478,6 +575,42 @@ export const useFloor = create<FloorState>((set, get) => ({
     if (!address) {
       set({ notice: { tone: "err", text: "That is not a TON address. Paste the full house jetton wallet address." } });
       return;
+    }
+    const forbidden = forbiddenConfigAddress(address, get().account);
+    if (forbidden || sameAddress(address.toRawString(), get().token)) {
+      set({
+        notice: {
+          tone: "err",
+          text: `That is ${forbidden ?? "the RISER token itself"}, not the house jetton wallet. Use “Read it from the token” — nothing was sent.`,
+        },
+      });
+      return;
+    }
+    // The one correct value is whatever the token says the house's
+    // jetton wallet is. Anything else would strand every deposit.
+    const token = get().token;
+    if (token && HOUSE_ADDRESS) {
+      set({ notice: { tone: "pending", text: "Checking that wallet against the RISER token…" } });
+      try {
+        const expected = await jettonWalletOf(token, HOUSE_ADDRESS);
+        if (!expected || !sameAddress(address.toRawString(), expected)) {
+          set({
+            notice: {
+              tone: "err",
+              text: "That is not the house jetton wallet the RISER token reports. Use “Read it from the token” and set exactly what it fills in — nothing was sent.",
+            },
+          });
+          return;
+        }
+      } catch {
+        set({
+          notice: {
+            tone: "err",
+            text: "The RISER token could not be read just now, so the wallet was not set. Try again in a few seconds.",
+          },
+        });
+        return;
+      }
     }
     await houseMessage(
       get,
