@@ -54,3 +54,5 @@ owner wallet), v2 0QDEPXQOWVXQcpMKCN8IDArpMDYoCkpTpWsXXRgiT6n2yUVk
 (Fortuna design, bank funded with test RISER — owner-withdraw before
 abandoning). Mainnet owner UQA6edzzStY7scTPMoDLhFM9DiZKkeIviXmUtaZbMwuykCIk;
 recompute mainnet house for v3 code before mainnet.
+
+House v3 (hash chain) testnet: 0QBaB49fcw_zwxRPfww9LqptT5HAH4yEYBicpFifOLHzPOwy
