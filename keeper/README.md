@@ -1,13 +1,24 @@
 # Riser TON Keeper — hash-chain randomness
 
-Settles pending Covenant Floor games by revealing links from a pre-committed
-hash chain. **No Fortuna, no VRF oracle.** The keeper commits a chain
-commitment to the house contract up front; every game is then settled by the
-next link, which was fixed before the game was played. The keeper cannot
-choose or bias an outcome — its only power is *withholding* a reveal
-(liveness) — and withholding is expensive for the house: after 600s anyone
-can `TimeoutSettle` a stuck round, paying the player the round's **max
-payout** (link not consumed). Keep the keeper up.
+Settles pending Covenant Floor entries by revealing links from a
+pre-committed hash chain. **No Fortuna, no VRF oracle.** The keeper commits
+a chain commitment to the house contract up front; every entry is then
+settled by the next link, which was fixed before the entry was created.
+The keeper cannot choose or bias an outcome — its only power is
+*withholding* a reveal (liveness) — and withholding is expensive for the
+house: after 600s anyone can `TimeoutSettle` a stuck entry (link not
+consumed). What that costs depends on the entry kind (v4):
+
+| kind | entry | 600s timeout |
+|---|---|---|
+| 0 `single` | a `Play` round (games 0–6) | player paid the round's **max payout** |
+| 1 `session` | one reveal-needing step of an interactive session (games 7–11) | player paid the session's **reserved max payout** |
+| 2 `lottery` | a `CloseLottery` draw | no prize invented — the round **reopens**, entries and pot intact |
+
+All three kinds share **one FIFO pending queue** and are settled by the
+same keeper `Reveal`, one link each, oldest first. Kind only changes
+logging, health reporting and the timeout consequence — never whether or
+how the keeper reveals. Keep the keeper up.
 
 ## How it works
 
@@ -21,7 +32,7 @@ Reveal      { nonce, reveal: x_2 }  …               ← settles oldest pending
 ```
 
 The contract checks `H(reveal) == currentCommitment`, settles the oldest
-pending game with `reveal` as the randomness seed, then sets
+pending entry with `reveal` as the randomness seed, then sets
 `currentCommitment = reveal`. The hash definition lives in exactly one place,
 [`src/chain.mjs`](src/chain.mjs) — if the contract's hash ever changes, change
 `hashValue` there and nothing else.
@@ -29,18 +40,28 @@ pending game with `reveal` as the randomness seed, then sets
 The loop (every `KEEPER_POLL_MS`, default 3s):
 
 1. **Sync** position from the on-chain `chainCommitment()` by finding it inside
-   a stored chain — restart recovery never trusts local counters.
-2. **Scan** pending games via `chainData()` (`pendingCount` + `headNonce`;
-   falls back to `nonce()` + `pendingOf(q)` scanning).
-3. **Chain supply**: when `revealsLeft < KEEPER_ROTATE_BELOW` (default 100),
+   a stored chain (commitment index map, O(1) per poll) — restart recovery
+   never trusts local counters.
+2. **Scan** pending entries via `chainData()` (`pendingCount` + `headNonce`),
+   then enumerate them with `pendingOf(q)` (full v4 tuple: kind, sessionId,
+   action, arg, deadline, …) for the kind breakdown and head-entry health.
+   Enumeration is cached (entry fields are immutable; overdue entries are
+   re-verified) and RPC-budgeted, and partial kind data never blocks
+   revealing. Falls back to `nonce()` + `pendingOf(q)` scanning without
+   `chainData()`.
+3. **Chain supply**: when `revealsLeft < KEEPER_ROTATE_BELOW` (default 500),
    generate + persist (encrypted) the next chain and commit it — the contract
    queues it as the next chain and activates it automatically at exhaustion,
    so early commit is always safe. A chain is always persisted **before** its
    `CommitChain` is sent.
-4. **Reveal** for the oldest pending game; the local index advances **only**
-   after the on-chain commitment becomes the reveal that was sent. A reveal
-   that times out or hits an already-settled/reclaimed game does not consume
-   the link — the same link settles the next game.
+4. **Reveal** for the oldest pending entry, attaching **≥ 0.02 TON** (v4
+   poker showdowns need ~0.013 TON of gas; default attach 0.05, floor
+   enforced in config and again at send time). The local index advances
+   **only** after the on-chain commitment becomes the reveal that was sent
+   (or, on the last link, the queued next chain's commitment as it
+   activates). A reveal that times out or hits an already-settled/timed-out
+   entry does not consume the link — the same link settles the next entry,
+   whatever its kind.
 
 Safety behaviours:
 
@@ -51,14 +72,18 @@ Safety behaviours:
 - RPC failures (incl. toncenter 429s) abort the cycle with backoff — they are
   never mistaken for "getter missing".
 - Secrets (mnemonic, chain key, unrevealed links) are never logged. Reveal
-  values are never logged at all, even after confirmation.
+  values are never logged at all, even after confirmation. Reveal logs are
+  kind-aware (kind/sessionId/action/arg/deadline/seconds-to-timeout) and
+  the keeper warns when the head entry is within 120s of its 600s timeout,
+  naming the per-kind consequence. An unknown future kind is warned about
+  once and still revealed FIFO.
 
 ## ⚠️ Keeper wallet = bot wallet, low balance only
 
 `KEEPER_MNEMONIC` must be a **dedicated throwaway W5 wallet** holding only a
 small TON float (~1 TON) for sending `CommitChain`/`Reveal` messages
-(0.05 TON attached per message, mostly returned/bounced back; net cost is
-gas). It must **never** be the owner wallet and never hold house funds or
+(0.05 TON attached per message by default, minimum 0.02; excess stays in
+the house float / bounces back on failure — net cost is gas). It must **never** be the owner wallet and never hold house funds or
 jettons of value. If this service leaks, the loss is the float — the keeper
 key cannot touch the bank; it can only reveal.
 
@@ -77,10 +102,10 @@ down offline, fund ~1 TON, and put the words only in the Railway env var.
 | `TON_RPC_ENDPOINT` | | toncenter for network | JSON-RPC endpoint override |
 | `TONCENTER_API_KEY` | strongly recommended | — | toncenter free tier 429s within seconds at this poll rate — get a free key or use your own RPC |
 | `KEEPER_DRY_RUN` | | — | `1` = print actions, send nothing (chain still generated + persisted encrypted, so a later real run commits the same chain) |
-| `KEEPER_CHAIN_LENGTH` | | `10000` | reveals per chain |
-| `KEEPER_ROTATE_BELOW` | | `100` | prepare/commit next chain below this many reveals |
+| `KEEPER_CHAIN_LENGTH` | | `50000` | reveals per chain (single rounds + session steps + lottery draws) |
+| `KEEPER_ROTATE_BELOW` | | `500` | prepare/commit next chain below this many reveals |
 | `KEEPER_POLL_MS` | | `3000` | poll interval |
-| `KEEPER_MSG_VALUE_TON` | | `0.05` | TON attached to each commit/reveal |
+| `KEEPER_MSG_VALUE_TON` | | `0.05` | TON attached to each commit/reveal — **minimum 0.02** (v4 reveal gas); lower values are rejected at startup and at send time |
 | `KEEPER_LOW_BALANCE_TON` | | `0.2` | warn below this keeper balance |
 | `KEEPER_CONFIRM_TIMEOUT_MS` | | `90000` | wait for on-chain confirmation before retry logic |
 | `KEEPER_COMMIT_RETRY_MS` | | `120000` | cooldown before re-sending an unconfirmed commit |
@@ -93,8 +118,9 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
 Back the chain key up offline with the mnemonic. **Losing the chain file or
-its key while a chain is live means pending games cannot be revealed** (they
-timeout-settle at max payout after 600s; the owner can force-rotate the chain
+its key while a chain is live means pending entries cannot be revealed**
+(single/session entries timeout-settle at max payout after 600s, a lottery
+draw reopens; the owner can force-rotate the chain
 when nothing is pending — see playbook).
 
 ## Run locally
@@ -114,8 +140,18 @@ KEEPER_CHAIN_KEY=<64 hex> KEEPER_MNEMONIC="word1 … word24" npm start
 ```
 
 Health: `GET /health` →
-`{ ok, revealsLeft, lastRevealAt, pendingSeen, pendingTotalSeen, network, dryRun, unknownChain, updatedAt }`
+`{ ok, revealsLeft, lastRevealAt, pendingSeen, pendingTotalSeen,
+pendingByKind: {single, session, lottery, unknown}, pendingByKindComplete,
+headNonce, headKind, headKindName, headDeadline, secondsToHeadTimeout,
+nextChainQueued, unknownNextChain, network, dryRun, unknownChain, updatedAt }`
 (HTTP 503 when `ok` is false). No secrets on this endpoint.
+`pendingByKind` counts the pending queue by kind; it is exact unless
+`pendingByKindComplete` is false (enumeration hit its RPC budget/span cap
+or `pendingOf` is unavailable — reveals are unaffected either way).
+`headKind`/`headDeadline`/`secondsToHeadTimeout` describe the oldest
+pending entry (null when nothing is pending; seconds can go negative once
+the 600s deadline has passed). `nextChainQueued` is true while a next
+chain is queued on-chain awaiting activation.
 
 ## Deploy on Railway
 
@@ -123,8 +159,9 @@ Health: `GET /health` →
    (start command `npm start`; Node ≥ 20).
 2. Add a **volume** mounted at `/data` — the encrypted chain file must survive
    redeploys. Set `KEEPER_CHAIN_FILE=/data/keeper-chain.enc.json`.
-   ⚠️ Without a volume, every redeploy loses the chain: pending games
-   timeout-settle at max payout and the owner must force-rotate the chain.
+   ⚠️ Without a volume, every redeploy loses the chain: pending
+   single/session entries timeout-settle at max payout (a lottery draw
+   reopens) and the owner must force-rotate the chain.
 3. Set env vars: `HOUSE_ADDRESS`, `NETWORK`, `KEEPER_MNEMONIC`,
    `KEEPER_CHAIN_KEY`, `TONCENTER_API_KEY` (or `TON_RPC_ENDPOINT`).
 4. Deploy, then check logs: startup line shows the keeper wallet address and
@@ -145,26 +182,33 @@ keeper address cannot be the owner, house, token, or house jetton wallet.
 Verify the house `keeper()` getter returns that address; the keeper also
 warns in logs if it doesn't match. Until SetKeeper is done, reveals bounce
 and the keeper retries — no funds are lost (messages bounce), but rounds
-timeout-settle at max payout after 600s, so do this before opening play.
+timeout-settle after 600s (max payout / lottery reopen), so do this
+before opening play.
 
 ## Rotation (normal operation)
 
-Automatic: below 100 reveals the next chain is generated, persisted, and
-committed; the contract queues it and activates it at exhaustion. Nothing to
-do. A 10,000-link chain covers 10,000 settled games.
+Automatic: below 500 reveals the next chain is generated, persisted, and
+committed; the contract queues it (`nextChainQueued: true` in `/health`)
+and activates it at exhaustion. Nothing to do. A 50,000-link chain covers
+50,000 settled entries across single rounds, session steps and lottery
+draws.
 
 ## Incident playbook
 
-**Keeper down / pending games stuck** — check `/health` and logs; check keeper
-wallet balance (top up ~1 TON); check RPC 429s (set `TONCENTER_API_KEY`).
-After 600s anyone can `TimeoutSettle` a stuck round at **max payout** (house
-fault), so downtime costs real money; the keeper settles the backlog FIFO
-when it returns, and timeout-settled rounds don't consume links.
+**Keeper down / pending entries stuck** — check `/health`
+(`pendingByKind`, `headKind`, `secondsToHeadTimeout`) and logs; check
+keeper wallet balance (top up ~1 TON); check RPC 429s (set
+`TONCENTER_API_KEY`). After 600s anyone can `TimeoutSettle` a stuck entry:
+single rounds and session steps pay **max payout** (house fault), a
+lottery draw **reopens** with entries/pot intact. Downtime therefore
+costs real money on games/sessions; the keeper settles the backlog FIFO
+when it returns, and timeout-settled entries don't consume links.
 
 **Chain file lost or key lost** — the on-chain chain is orphaned; nobody can
 reveal for it. Keeper logs `unknown-onchain-chain` and refuses to overwrite.
 Options: (a) restore file/key from backup and restart; (b) wait for pending
-rounds to timeout-settle (600s, max payout), then owner sends `CommitChain`
+entries to timeout-settle (600s; max payout / lottery reopen), then owner
+sends `CommitChain`
 with the trailing **force** bit (owner-only, nothing pending) to replace the
 orphaned chain — or simply let the keeper commit fresh once nothing is
 pending and the orphaned chain is exhausted/force-replaced. Do **not** delete
@@ -179,13 +223,13 @@ settlements are predictable and the float is gone:
    (fresh volume path), update env (`KEEPER_MNEMONIC`, `KEEPER_CHAIN_KEY`).
 5. Restart: keeper generates + commits a fresh chain. Pending rounds under
    the leaked chain cannot be force-rotated until they settle/timeout
-   (600s, max payout) — announce the pause and do not let new games be
-   played against a leaked chain.
+   (600s; max payout / lottery reopen) — announce the pause and do not let
+   new entries be created against a leaked chain.
 
 **Wrong house/network env** — keeper logs house + network + wallet at startup;
 `keeper()` mismatch warning means SetKeeper points elsewhere. Fix env, restart.
 
-## Contract interface (verified against CovenantHouse.tolk v3, 2026-12-18)
+## Contract interface (verified against CovenantHouse.tolk v4, 2026-12-18)
 
 - `CommitChain` op `0x52495309` `{commitment:uint256, reveals:uint32}`,
   owner-or-keeper. Active immediately if no live chain and nothing pending;
@@ -194,32 +238,39 @@ settlements are predictable and the float is gone:
   `force` bit replaces the active chain when nothing is pending (recovery);
   this keeper never sends it.
 - `Reveal` op `0x5249530A` `{nonce:uint64, reveal:uint256}`, keeper-only;
-  nonce must be the head (oldest) pending round; `H(reveal) == commitment`
-  or rejected without consuming the link.
-- `TimeoutSettle` op `0x5249530B` `{queryId:uint64}`, anyone after 600s;
-  pays max payout, link not consumed.
+  nonce must be the head (oldest) pending entry — single round, session
+  step or lottery draw, one FIFO queue; `H(reveal) == commitment` or
+  rejected without consuming the link. Attach ≥ 0.02 TON.
+- `TimeoutSettle` op `0x5249530B` `{queryId:uint64}`, anyone after the
+  entry's 600s deadline; link not consumed. Single: max payout to the
+  player. Session: session reserved max payout to the player. Lottery:
+  round reopens (entries/pot intact). This keeper never sends it.
 - `SetKeeper` op `0x5249530C` `{keeper:address}`, owner-only; keeper is the
   owner at deploy until set.
 - `H(x) = hash(cell(x:uint256))` (contract `chainHash`) — implemented in
   `src/chain.mjs`, unit-tested against `@ton/core` cell hashing.
 - Getters used: `chainData()` (active, commitment, revealsLeft,
   totalReveals, nextSet, nextCommitment, nextReveals, pendingCount,
-  headNonce), `keeper()`, with `chainCommitment()`/`revealsLeft()`/
-  `nonce()`/`pendingOf(q)` as fallbacks. Play requires
-  `revealsLeft > pendingCount`, so every pending round owns a reserved link.
-- Beta mixes the player's `playerSeed` with the reveal on-chain, so neither
-  keeper nor player alone controls the outcome; the keeper never needs the
-  seed and cannot predict a round's beta before Play.
+  headNonce), `keeper()`, `pendingOf(q)` (full v4 tuple parsed in
+  `src/ton.mjs`: found, player, stake, game, choice, deadline, playerSeed,
+  attached, maxPayout, linkIndex, **kind, sessionId, action, arg**), with
+  `chainCommitment()`/`revealsLeft()`/`nonce()` as fallbacks. `Play`,
+  reveal-needing session steps and `CloseLottery` all require
+  `revealsLeft > pendingCount`, so every pending entry owns a reserved link.
+- Beta mixes the player's `playerSeed` with the reveal on-chain (per-kind
+  layouts in `contract/wrappers/opcodes.ts`), so neither keeper nor player
+  alone controls the outcome; the keeper never needs the seed and cannot
+  predict an entry's beta before it is created.
 
 ## Layout
 
 ```
-src/chain.mjs    hash definition + chain generation/verification (ONE place)
+src/chain.mjs    hash definition + chain generation/verification + commitment index map (ONE place)
 src/store.mjs    AES-256-GCM encrypted state file, atomic writes
 src/decide.mjs   pure rotation/reveal decisions + contract assumptions A1–A3
-src/ton.mjs      RPC client, W5 wallet, getters, message builders
+src/ton.mjs      RPC client, W5 wallet, getters (incl. pendingOf v4 parser), message builders
 src/keeper.mjs   the loop: sync → scan → supply → reveal
 src/config.mjs   env parsing (secrets from env only)
 src/index.mjs    entry point + /health
-test/            node --test: chain, store, decide, messages/config, loop (fake house)
+test/            node --test: chain, store, decide, messages/config/pendingOf, loop (kind-tagged fake house)
 ```

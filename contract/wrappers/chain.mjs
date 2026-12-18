@@ -1,4 +1,4 @@
-// CovenantHouse v3 hash-chain reference helpers (keeper + frontend).
+// CovenantHouse v4 hash-chain reference helpers (keeper + frontend).
 // These MUST match contracts/CovenantHouse.tolk exactly:
 //
 //   H(x) = hash(cell(x:uint256))
@@ -60,6 +60,39 @@ export function betaFor({ reveal, playerSeed, player, nonce, game, choice }) {
       .storeUint(nonce, 64)
       .storeUint(game, 8)
       .storeUint(choice, 16)
+      .endCell()
+      .hash(),
+  );
+}
+
+/**
+ * v4 session step beta, exactly as the contract computes it.
+ * player: Address; sessionId/step/game/action/arg: number|bigint.
+ * playerSeed must be FRESH for every start/action.
+ */
+export function sessionBetaFor({ reveal, playerSeed, player, sessionId, step, game, action, arg }) {
+  return toBigInt(
+    beginCell()
+      .storeUint(reveal, 256)
+      .storeUint(playerSeed, 256)
+      .storeAddress(player)
+      .storeUint(sessionId, 64)
+      .storeUint(step, 32)
+      .storeUint(game, 8)
+      .storeUint(action, 8)
+      .storeUint(arg, 16)
+      .endCell()
+      .hash(),
+  );
+}
+
+/** v4 lottery draw beta: hash(cell(reveal, round, totalScrolls)). */
+export function lotteryBetaFor({ reveal, round, totalScrolls }) {
+  return toBigInt(
+    beginCell()
+      .storeUint(reveal, 256)
+      .storeUint(round, 64)
+      .storeUint(totalScrolls, 64)
       .endCell()
       .hash(),
   );

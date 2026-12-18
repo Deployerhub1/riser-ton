@@ -419,6 +419,12 @@ export function HousePage() {
   const nextChainSet = useFloor((s) => s.nextChainSet);
   const nextReveals = useFloor((s) => s.nextReveals);
   const pendingCount = useFloor((s) => s.pendingCount);
+  const sessionCount = useFloor((s) => s.sessionCount);
+  const lockedTotal = useFloor((s) => s.lockedTotal);
+  const totalWeighted = useFloor((s) => s.totalWeighted);
+  const stakerUndistributed = useFloor((s) => s.stakerUndistributed);
+  const lottery = useFloor((s) => s.lottery);
+  const closeLottery = useFloor((s) => s.closeLottery);
   const deadPending = useFloor((s) => s.deadPending);
   const setKeeper = useFloor((s) => s.setKeeper);
   const houseJettonWallet = useFloor((s) => s.houseJettonWallet);
@@ -599,7 +605,21 @@ export function HousePage() {
           <Figure label="Dead wallet" value={shortAddr(dead)} />
           <Figure label="Dead cut waiting to burn" value={deadPending ?? "Unread"} hint="RISER" />
           <Figure label="Rounds waiting for reveal" value={pendingCount == null ? "Unread" : String(pendingCount)} />
+          <Figure label="Live hands (sessions)" value={sessionCount == null ? "Unread" : String(sessionCount)} />
+          <Figure label="Locked principal" value={lockedTotal ?? "Unread"} hint="RISER in locks + pilgrimage" />
+          <Figure label="Total lock weight" value={totalWeighted ?? "Unread"} hint="amount × term weight" />
+          <Figure label="Staker share waiting" value={stakerUndistributed ?? "Unread"} hint="RISER, shareable from Wallet" />
+          <Figure label="Lottery pot" value={lottery ? `${lottery.round} · ${lottery.totalScrolls} scrolls` : "Unread"} hint={lottery ? (lottery.state === 1 ? "round closed, draw queued" : "round open") : undefined} />
         </div>
+        {lottery && lottery.state === 0 && lottery.totalScrolls !== "0" ? (
+          <div className="mt-4">
+            <Ghost onClick={() => void closeLottery()}>Close lottery round and draw</Ghost>
+            <p className="mt-2 text-xs text-muted">
+              Queues the draw reveal: one scroll wins 90% of the pot, 10% carries. The keeper can
+              close it too.
+            </p>
+          </div>
+        ) : null}
         <p className="mt-4 text-xs text-muted">
           House{" "}
           <a className="text-lime" href={explorerAddressUrl(HOUSE_ADDRESS)} target="_blank" rel="noreferrer">
@@ -607,8 +627,7 @@ export function HousePage() {
           </a>
         </p>
         <p className="mt-2 text-xs text-muted">
-          Each live round carries a 0.005 GRAM network fee, unused part returned. The stake
-          itself comes out of the vault in RISER.
+          Each live round and each interactive move carries a 0.005 GRAM network fee, unused part returned. The stake itself comes out of the vault in RISER.
         </p>
       </Panel>
 

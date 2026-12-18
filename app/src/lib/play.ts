@@ -1,5 +1,5 @@
 import { beginCell } from "@ton/core";
-import { statedExactSum, type TableId } from "@/data/tables";
+import { BACCARAT_MULTS, KENO_MULTS, MINES_EDGE, statedExactSum, type TableId } from "@/data/tables";
 
 export type Suit = "spade" | "heart" | "diamond" | "club";
 export type Card = { rank: string; suit: Suit };
@@ -168,9 +168,8 @@ export function drawKeno(picks: number[], stake: number, rng?: Rand): Show {
     : shuffle(Array.from({ length: 40 }, (_, i) => i + 1)).slice(0, 10).sort((a, b) => a - b);
   const hits = picks.filter((n) => draw.includes(n));
   const full = picks.length > 0 && hits.length === picks.length;
-  let mult = full ? 80 : 0;
+  const mult = full ? (KENO_MULTS[picks.length - 1] ?? 0) : 0;
   let payout = stake * mult;
-  if (payout > 10_000) payout = 10_000;
   const tone: Tone = payout > stake ? "gain" : payout === 0 ? "loss" : "push";
   return {
     stake,
@@ -228,9 +227,9 @@ export function dealBaccarat(side: string, stake: number, rng?: Rand): Show {
   }
   const winner = pt > bt ? "Player" : bt > pt ? "Banker" : "Tie";
   let mult = 0;
-  if (side === "Tie") mult = winner === "Tie" ? 9 : 0;
+  if (side === "Tie") mult = winner === "Tie" ? BACCARAT_MULTS.Tie : 0;
   else if (winner === "Tie") mult = 1;
-  else mult = winner === side ? 2 : 0;
+  else if (winner === side) mult = side === "Banker" ? BACCARAT_MULTS.Banker : BACCARAT_MULTS.Player;
   return paid(stake, mult, `${winner} ${pt}–${bt}`, { cards: player, dealer: banker });
 }
 
@@ -262,7 +261,6 @@ export function dealHiLo(call: string, stake: number, rng?: Rand): Show {
     mult = hit ? 1.9 : 0;
     tone = hit ? "gain" : "loss";
   }
-  if (mult > 20) mult = 20;
   const { payout } = money(stake, mult);
   return {
     stake,
@@ -277,10 +275,12 @@ export function placeMines() {
   return shuffle(Array.from({ length: 25 }, (_, i) => i)).slice(0, 3);
 }
 
+/** Cash-out multiplier after `safe` safe tiles: fair odds x 0.97, 2dp. */
 export function mineMult(safe: number) {
-  let mult = 1;
-  for (let i = 0; i < safe; i++) mult *= (25 - i) / (22 - i);
-  return Math.round(mult * 100) / 100;
+  if (safe <= 0) return 0;
+  let fair = 1;
+  for (let i = 0; i < safe; i++) fair *= (25 - i) / (22 - i);
+  return Math.floor(MINES_EDGE * fair * 100 + 0.5) / 100;
 }
 
 export function handTotal(cards: Card[]) {
@@ -512,4 +512,172 @@ export function showFromBeta(
 export function applyChainPayout(show: Show, payout: number): Show {
   const tone: Tone = payout > show.stake ? "gain" : payout === show.stake ? "push" : "loss";
   return { ...show, payout, tone };
+}
+
+/* ------------------------------------------------------------------ */
+/* v4 sessions: packed hands from sessionOf                             */
+/* Packed hand: count in bits 0..3, card i in 6 bits at 4 + 6*i.       */
+/* Card 0..51: rank = card % 13 (0 = ace), suit = card / 13.            */
+/* ------------------------------------------------------------------ */
+
+export function unpackHand(packed: bigint): Card[] {
+  const count = Number(packed & 15n);
+  const cards: Card[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const index = Number((packed >> BigInt(4 + 6 * i)) & 63n);
+    if (index < 52) cards.push(cardFromIndex(index));
+  }
+  return cards;
+}
+
+export function packHand(cards: Card[]): bigint {
+  let packed = BigInt(cards.length);
+  cards.forEach((card, i) => {
+    const index = SUITS.indexOf(card.suit) * 13 + RANKS.indexOf(card.rank);
+    packed |= BigInt(index) << BigInt(4 + 6 * i);
+  });
+  return packed;
+}
+
+/** Tiles opened in mines, from the openedMask bitmask. */
+export function unpackTiles(mask: bigint): number[] {
+  const tiles: number[] = [];
+  for (let i = 0; i < 25; i += 1) if ((mask >> BigInt(i)) & 1n) tiles.push(i);
+  return tiles;
+}
+
+export type SessionCards = {
+  cardsA: Card[];
+  cardsB: Card[];
+  dealer: Card[];
+  board: Card[];
+  opened: number[];
+  safeCount: number;
+};
+
+/**
+ * Rebuild the final cards of a settled session step from its beta.
+ * The session row is deleted at settlement, so the last step's cards
+ * only exist as draws from that step's beta over the dealt mask —
+ * exactly as the contract drew them (k-th undealt card, counter
+ * starting at 0 for the step). `before` is the last sessionOf read
+ * before the step; action/arg are what the player sent.
+ */
+export function applySessionStep(
+  game: number,
+  before: SessionCards & { dealtMask: bigint; flags: number },
+  action: number,
+  arg: number,
+  beta: bigint,
+): SessionCards {
+  const rng = seededRand(beta);
+  let mask = before.dealtMask;
+  const drawRemaining = (): Card => {
+    let dealt = 0;
+    for (let c = 0; c < 52; c += 1) if ((mask >> BigInt(c)) & 1n) dealt += 1;
+    let k = rng(52 - dealt);
+    for (let c = 0; c < 52; c += 1) {
+      if ((mask >> BigInt(c)) & 1n) continue;
+      if (k === 0) {
+        mask |= 1n << BigInt(c);
+        return cardFromIndex(c);
+      }
+      k -= 1;
+    }
+    return cardFromIndex(0); // unreachable
+  };
+  const dealerPlayFrom = (dealer: Card[]): Card[] => {
+    const hand = [...dealer];
+    while (hand.length < 2 || handTotal(hand).total < 17) hand.push(drawRemaining());
+    return hand;
+  };
+  const out: SessionCards = {
+    cardsA: [...before.cardsA],
+    cardsB: [...before.cardsB],
+    dealer: [...before.dealer],
+    board: [...before.board],
+    opened: [...before.opened],
+    safeCount: before.safeCount,
+  };
+  const activeB = (before.flags & 4) !== 0;
+  const isSplit = (before.flags & 2) !== 0;
+
+  if (game === 7) {
+    // Mines pick: mine iff rand(beta, 0, 25 - safe) < 3.
+    const draw = rng(25 - before.safeCount);
+    if (draw >= 3) {
+      out.opened = [...out.opened, arg];
+      out.safeCount += 1;
+    }
+    return out;
+  }
+  if (game === 8 || game === 11) {
+    if (action === 0) {
+      if (game === 8) {
+        out.cardsA = [drawRemaining(), drawRemaining()];
+        out.dealer = [drawRemaining()];
+        if (handTotal(out.cardsA).total === 21) out.dealer = dealerPlayFrom(out.dealer);
+      } else {
+        out.cardsA = [drawRemaining(), drawRemaining()];
+        out.cardsB = [drawRemaining(), drawRemaining()];
+        out.dealer = [drawRemaining()];
+        if (handTotal(out.cardsA).total === 21 && handTotal(out.cardsB).total === 21) {
+          out.dealer = dealerPlayFrom(out.dealer);
+        }
+      }
+      return out;
+    }
+    if (action === 1) {
+      const hand = activeB ? out.cardsB : out.cardsA;
+      hand.push(drawRemaining());
+      const total = handTotal(hand).total;
+      const advances = game === 8 ? total >= 21 && isSplit && !activeB : total >= 21 && !activeB && handTotal(out.cardsB).total !== 21;
+      const bustsOut = game === 8 && total > 21 && !isSplit;
+      if (!advances && !bustsOut && total >= 21) out.dealer = dealerPlayFrom(out.dealer);
+      return out;
+    }
+    if (action === 2) {
+      // Stand: advance steps change nothing; final stand deals the dealer.
+      const advances = !activeB && (game === 11 ? handTotal(out.cardsB).total !== 21 : isSplit);
+      if (!advances) out.dealer = dealerPlayFrom(out.dealer);
+      return out;
+    }
+    if (action === 3) {
+      out.cardsA.push(drawRemaining());
+      if (handTotal(out.cardsA).total <= 21) out.dealer = dealerPlayFrom(out.dealer);
+      return out;
+    }
+    if (action === 4) {
+      const [first, second] = out.cardsA;
+      out.cardsA = [first, drawRemaining()];
+      out.cardsB = [second, drawRemaining()];
+      if (first.rank === "A") out.dealer = dealerPlayFrom(out.dealer);
+      return out;
+    }
+    return out;
+  }
+  if (game === 9) {
+    if (action === 0) {
+      out.cardsA = [drawRemaining(), drawRemaining()];
+      out.board = [drawRemaining(), drawRemaining(), drawRemaining()];
+    } else if (action === 8) {
+      out.board = [...out.board, drawRemaining(), drawRemaining()];
+      out.dealer = [drawRemaining(), drawRemaining()];
+    }
+    return out;
+  }
+  if (game === 10) {
+    if (action === 0) {
+      out.cardsA = [drawRemaining(), drawRemaining()];
+    } else if (action === 8 || action === 9) {
+      if (out.board.length === 0) out.board = [drawRemaining(), drawRemaining(), drawRemaining()];
+      else if (out.board.length === 3) out.board = [...out.board, drawRemaining()];
+      else {
+        out.board = [...out.board, drawRemaining()];
+        out.dealer = [drawRemaining(), drawRemaining()];
+      }
+    }
+    return out;
+  }
+  return out;
 }

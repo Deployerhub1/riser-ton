@@ -19,7 +19,7 @@ export const HOUSE_ADDRESS: string = (import.meta.env.VITE_HOUSE_ADDRESS ?? "").
 export const OWNER_ADDRESS: string = (import.meta.env.VITE_OWNER_ADDRESS ?? "").trim();
 
 /**
- * Hash-chain fairness (contract v3). The house commits to a chain of
+ * Hash-chain fairness (contract v4). The house commits to a chain of
  * secrets up front; each round the keeper reveals the next secret and
  * the player's own seed mixes in. A round the house does not reveal
  * within this window can be settled by anyone for the maximum payout.
@@ -28,6 +28,10 @@ export const REVEAL_TIMEOUT_SECONDS = 600;
 
 /** Attached to every Play. The unused part is returned to the player. */
 export const PLAY_ATTACH = "0.005";
+/** Attached to StartSession / SessionAction / CloseLottery. Unused part returned. */
+export const SESSION_ATTACH = "0.005";
+/** Player-action deadline in a session; after it anyone may close it as abandoned. */
+export const PLAYER_TTL_SECONDS = 3600;
 
 export const TONCENTER_ENDPOINT =
   NETWORK === "testnet"
@@ -39,7 +43,7 @@ export const EXPLORER =
 
 export const RISER_DECIMALS = 9;
 
-/** House message opcodes. These values are shared with the house contract. */
+/** House message opcodes (contract v4). Shared exactly with the house contract. */
 export const OPCODES = {
   SetToken: 0x52495301,
   SetHouseJettonWallet: 0x52495302,
@@ -50,20 +54,53 @@ export const OPCODES = {
   OwnerWithdrawTon: 0x52495308,
   /** Commit a fresh fairness chain. Owner or keeper. */
   CommitChain: 0x52495309,
-  /** Settle a round the house did not reveal in time, at max payout. Anyone. */
+  /** Settle a round/step the house did not reveal in time, at max payout. Anyone. */
   TimeoutSettle: 0x5249530b,
   /** Set the keeper wallet that reveals each round. Owner only. */
   SetKeeper: 0x5249530c,
+  FlushDead: 0x5249530d,
+  // v4 interactive sessions: {game:uint8, stake:coins, playerSeed:uint256}
+  StartSession: 0x5249530e,
+  // {action:uint8, arg:uint16, playerSeed:uint256} — fresh seed every action
+  SessionAction: 0x5249530f,
+  // {player:address} — anyone, after the 1-hour player deadline
+  CloseAbandoned: 0x52495310,
+  // v4 locks / pilgrimage / staking (amounts come out of the vault)
+  Lock: 0x52495311, //            {amount:coins, days:uint16} days 7/30/90
+  Pilgrimage: 0x52495312, //      {amount:coins, days:uint16} at least 1,000,000 RISER
+  Unlock: 0x52495313, //          {lockId:uint64} after maturity only
+  ClaimStakerRewards: 0x52495314, // {} claimable rewards -> vault
+  DistributeStakerPot: 0x52495315, // {} anyone; fold undistributed share in
+  // v4 Chapel
+  Tithe: 0x52495316, //           {paidScrolls:uint64} at least 5, 0.01 RISER each
+  LotteryEnter: 0x52495317, //    {scrolls:uint64, mode:uint8} 0 pay 1 burn 2 faith 3 tithe
+  CloseLottery: 0x52495318, //    {} owner or keeper; queues the draw reveal
   /** Forward payload tag inside a jetton transfer that deposits into the vault. */
   Deposit: 0x52495344,
   /** Forward payload tag inside a jetton transfer that funds the house bank. */
   FundBank: 0x52495346,
+  /** Forward payload tag: tithe paid straight from the wallet. */
+  TitheTag: 0x52495354,
   /** Standard jetton transfer opcode. */
   JettonTransfer: 0x0f8a7ea5,
 } as const;
 
-/** Game ids sent in the Play message. Only these seven tables settle on TON. */
-export const GAME_IDS: Partial<Record<TableId, number>> = {
+/** SessionAction codes (0 is the internal deal step, never sent by players). */
+export const ACTION = {
+  Deal: 0,
+  Hit: 1,
+  Stand: 2,
+  Double: 3,
+  Split: 4,
+  Pick: 5, // mines, arg = tile 0..24
+  Cashout: 6, // mines, needs at least 1 safe pick
+  Fold: 7,
+  Call: 8,
+  Check: 9,
+} as const;
+
+/** Game ids: 0-6 are single-shot Play rounds, 7-11 interactive sessions. */
+export const GAME_IDS: Record<TableId, number> = {
   dice: 0,
   roulette: 1,
   slots: 2,
@@ -71,20 +108,28 @@ export const GAME_IDS: Partial<Record<TableId, number>> = {
   keno: 4,
   baccarat: 5,
   hilo: 6,
+  mines: 7,
+  blackjack: 8,
+  holdem: 9,
+  "heads-up": 10,
+  "two-seat": 11,
 };
 
-export const ON_CHAIN_TABLES: TableId[] = [
-  "dice",
-  "roulette",
-  "slots",
-  "plinko",
-  "keno",
-  "baccarat",
-  "hilo",
-];
+export const SESSION_TABLES: TableId[] = ["mines", "blackjack", "holdem", "heads-up", "two-seat"];
+export const SINGLE_TABLES: TableId[] = ["dice", "roulette", "slots", "plinko", "keno", "baccarat", "hilo"];
+/** Every table settles on TON once the house, token and chain are ready. */
+export const ON_CHAIN_TABLES: TableId[] = [...SINGLE_TABLES, ...SESSION_TABLES];
 
 export function isOnChainTable(id: TableId) {
   return ON_CHAIN_TABLES.includes(id);
+}
+export function isSessionTable(id: TableId) {
+  return SESSION_TABLES.includes(id);
+}
+/** Table for a contract game id, or null. */
+export function tableForGame(game: number): TableId | null {
+  const hit = (Object.entries(GAME_IDS) as [TableId, number][]).find(([, id]) => id === game);
+  return hit ? hit[0] : null;
 }
 
 /**
@@ -174,7 +219,7 @@ export function friendlyAddress(value: string | Address | null | undefined): str
   return address.toString({ testOnly: NETWORK === "testnet" });
 }
 
-/** Raw form, used as the stable key for locks kept on this device. */
+/** Raw form, for comparing addresses across friendly/raw spellings. */
 export function rawAddress(value: string | Address | null | undefined): string | null {
   if (!value) return null;
   const address = typeof value === "string" ? parseAddress(value) : value;

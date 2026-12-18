@@ -7,8 +7,8 @@ import { useFloor } from "@/lib/floor-store";
 import { Figure, Panel } from "@/components/ui";
 import { TableArt } from "@/components/table-art";
 
-/** Tables that settle on TON through the hash-chain house once it and the token are live. */
-const ON_TON = new Set(["roulette", "dice", "slots", "plinko", "keno", "baccarat", "hilo"]);
+/** All twelve tables settle on TON once the house, token and chain are live. */
+const ON_TON = new Set(["roulette", "dice", "slots", "plinko", "keno", "baccarat", "hilo", "mines", "blackjack", "holdem", "heads-up", "two-seat"]);
 
 /**
  * Lobby copy per table: subtitle, headline payout badge, payout chips and
@@ -42,26 +42,26 @@ const META: Record<TableId, { sub: string; badge: string; chips: string[]; cta: 
   },
   keno: {
     sub: "Pick from 40, draw 10",
-    badge: "80× full card",
-    chips: ["Pick 1–10", "80× full card", "10,000 cap"],
+    badge: "Full card pays by picks",
+    chips: ["Pick 1–10", "3.8× to 2,000× full card", "10,000 cap"],
     cta: "Pick your numbers",
   },
   baccarat: {
     sub: "Player, banker, tie",
     badge: "9× tie",
-    chips: ["2× player", "2× banker", "9× tie"],
+    chips: ["2× player", "1.95× banker", "9× tie"],
     cta: "Deal the cards",
   },
   hilo: {
     sub: "Higher or lower",
     badge: "1.9× a hit",
-    chips: ["1.9× a hit", "Capped at 20×", "Cash out anytime"],
-    cta: "Call the next card",
+    chips: ["One blind call", "1.9× a hit", "Same rank pushes"],
+    cta: "Make the call",
   },
   mines: {
     sub: "25 tiles, 3 mines",
     badge: "Cash out safe",
-    chips: ["25 tiles", "3 mines", "Safe path raises it"],
+    chips: ["25 tiles", "3 mines", "Cash out up to 2,231×"],
     cta: "Walk the field",
   },
   blackjack: {
@@ -77,15 +77,15 @@ const META: Record<TableId, { sub: string; badge: string; chips: string[]; cta: 
     cta: "Post the ante",
   },
   "heads-up": {
-    sub: "Two players, matched stacks",
-    badge: "2% rake",
-    chips: ["20 – 50,000 stacks", "Host is small blind", "2% winner rake"],
-    cta: "Face your opponent",
+    sub: "You against the house seat",
+    badge: "1.96× a win",
+    chips: ["20 – 50,000 stake", "Call or fold each street", "2% rake on a win"],
+    cta: "Take on the seat",
   },
   "two-seat": {
-    sub: "Both seats, same wager",
+    sub: "You play both seats",
     badge: "Two seats",
-    chips: ["Same wager both seats", "Blackjack rules"],
+    chips: ["Same wager both seats", "Hit or stand each seat"],
     cta: "Fill both seats",
   },
 };
@@ -137,7 +137,7 @@ export function Floor() {
           <span className="status-chip">{houseChip}</span>
           <ChainChip />
           <span className="status-chip">◆ RISER only</span>
-          <span className="status-chip">7 tables on-chain</span>
+          <span className="status-chip">12 tables on-chain</span>
           <span className="status-chip gold">Loss split 70 / 15 / 10 / 5</span>
         </div>
         <p className="lede masthead-lede">
@@ -176,13 +176,13 @@ export function Floor() {
             <p className="eyebrow">Take a seat</p>
             <h2 className="section-title">The tables</h2>
             <span className="count-chip">
-              <b>12</b> tables · <b>7</b> settle on TON · <b>5</b> on this device
+              <b>12</b> tables · all settle on TON
             </span>
           </div>
           <p className="section-note">
-            Tables marked <span className="text-lime">On TON</span> settle through the fairness
-            chain once the house is live. Tables marked <span className="text-gold">On this device</span> are
-            preview rounds for now — no RISER moves on them yet.
+            Every table settles through the fairness chain once the house, token and chain are
+            live. Until then rounds are clearly labelled previews and no RISER moves. Interactive
+            hands sign each move in your wallet.
           </p>
         </div>
 
@@ -278,8 +278,9 @@ export function Floor() {
             : "An empty bank stays empty. A failed read stays unread."}
         </p>
         <p className="mt-2 text-[13px] leading-relaxed text-muted">
-          Seven tables settle on TON once the house and token are live. The other five settle on
-          this device for now, and say so on the table.
+          All twelve tables settle on TON once the house, token and fairness chain are live.
+          Locks, pilgrimage, tithe and the holy lottery are on TON too; the pay desk and
+          competition are not yet, and say so in the Chapel.
         </p>
       </Panel>
 

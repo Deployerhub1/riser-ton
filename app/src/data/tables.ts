@@ -22,6 +22,24 @@ export type TableDef = {
   rules: string[];
 };
 
+/**
+ * Payout economics — the ONE place the app states multipliers.
+ * These must match the house contract exactly (contract/wrappers/opcodes.ts
+ * + contract/README.md). If the contract paytables change, change them here
+ * and in src/lib/play.ts (which reads these constants), nowhere else.
+ *
+ * Keno: a full card pays by pick count (index 0 = 1 pick). No payout cap;
+ * the bank must cover the full reserve or the round is refused.
+ */
+export const KENO_MULTS = [
+  3.8, 16, 78, 400, 2454, 17180, 146000, 1606000, 25700000, 796800000,
+] as const;
+/** Baccarat: Player 2x, Banker 1.95x (5% commission on the win), Tie 9x. */
+export const BACCARAT_MULTS = { Player: 2, Banker: 1.95, Tie: 9 } as const;
+/** Mines cash-out = fair odds x 0.97 (a 3% house edge), rounded to 2dp. */
+export const MINES_EDGE = 0.97;
+export const MINES_MAX_MULT = 2231; // all 22 safe tiles: 2300 x 0.97
+
 export const tables: TableDef[] = [
   {
     id: "roulette",
@@ -85,41 +103,40 @@ export const tables: TableDef[] = [
     id: "keno",
     name: "Keno",
     mark: "K",
-    line: "Pick 1 to 10 from 40. A full card pays 80×.",
+    line: "Pick 1 to 10 from 40. A full card pays by pick count.",
     min: "1",
     max: "10,000",
     rules: [
-      "Pick 1 to 10 numbers from 40.",
-      "The draw is 10.",
-      "A full card pays 80×.",
-      "The cap is 10,000 RISER.",
+      "Pick 1 to 10 numbers from 40. The draw is 10.",
+      "Only a full card pays — every pick must be drawn.",
+      "Full card pays 3.8× for 1 pick, 16× for 2, 78× for 3, 400× for 4, 2,454× for 5, and more for bigger picks.",
+      "Stake cap is 10,000 RISER. Big picks need a bank big enough to cover the full payout.",
     ],
   },
   {
     id: "baccarat",
     name: "Baccarat",
     mark: "B",
-    line: "Player and banker 2×. A tie pays 9×.",
+    line: "Player 2×. Banker 1.95×. A tie pays 9×.",
     min: "1",
     max: "500,000",
     rules: [
-      "Player and banker pay 2×.",
-      "A tie pays 9× and returns a player or banker wager.",
-      "Standard third-card rules.",
+      "Player pays 2×. Banker pays 1.95× — a 5% commission on a banker win.",
+      "A tie pays 9×, and a player or banker wager comes back on a tie.",
+      "Standard third-card rules, one fresh deck each round.",
     ],
   },
   {
     id: "hilo",
     name: "Hi-Lo",
     mark: "H",
-    line: "A hit multiplies by 1.9, capped at 20×.",
+    line: "One blind call. A hit pays 1.9×.",
     min: "1",
     max: "500,000",
     rules: [
-      "Call the next rank higher or lower.",
-      "A match stays.",
-      "A hit multiplies by 1.9, capped at 20×.",
-      "Cash out, or lose the wager on a miss.",
+      "Call higher or lower before either card is shown — one blind call.",
+      "Two different cards are dealt. If the second rank is the way you called, a hit pays 1.9×.",
+      "The same rank is a push and your stake comes back. The other way loses.",
     ],
   },
   {
@@ -130,9 +147,11 @@ export const tables: TableDef[] = [
     min: "1",
     max: "500,000",
     rules: [
-      "25 tiles, 3 mines.",
-      "Each safe reveal raises the cash-out.",
-      "A mine keeps the wager.",
+      "25 tiles, 3 mines hidden among them.",
+      "Pick tiles one at a time. Each safe tile raises the cash-out; the multiplier is the fair odds with a 3% house edge.",
+      "Cash out after any safe tile, or keep going. A mine keeps the wager.",
+      "Clearing all 22 safe tiles pays 2,231× and cashes out by itself.",
+      "On TON, every pick is its own wallet confirmation (0.005 GRAM, unused part returned).",
     ],
   },
   {
@@ -143,11 +162,11 @@ export const tables: TableDef[] = [
     min: "1",
     max: "500,000",
     rules: [
-      "Dealer stands on 17.",
-      "A natural pays 3 to 2.",
-      "Double a hard 9, 10, or 11.",
-      "Split a pair. Split aces take one card and stand.",
-      "The dealer hole card is drawn only when the player stands, doubles, or busts.",
+      "Dealer stands on all 17s. A natural pays 3 to 2 (2.5× back).",
+      "Double a hard 9, 10, or 11 for one more card, with a second stake from your vault.",
+      "Split a pair of the same rank, with a second stake. Split aces take one card each and stand; a two-card 21 after a split still pays as a natural.",
+      "The dealer hole card is drawn only when you stand, double, or bust — it is not hiding in the deal.",
+      "On TON, every hit, double and split is its own wallet confirmation (0.005 GRAM, unused part returned).",
     ],
   },
   {
@@ -158,38 +177,39 @@ export const tables: TableDef[] = [
     min: "1",
     max: "5,000",
     rules: [
-      "Ante, then two cards and a flop.",
-      "Call for exactly twice the ante, or fold.",
-      "The house must have at least a pair of fours.",
-      "A royal pays 100 to 1 on the ante.",
-      "Ante cap is 5,000 RISER.",
+      "Ante 1 to 5,000 RISER, then your two cards and the flop are dealt.",
+      "Fold and lose the ante, or call for exactly twice the ante to see the turn, river and the dealer's cards.",
+      "The dealer needs at least a pair of fours to qualify. If the dealer does not qualify, the ante pays and the call comes back — 4× the ante in total.",
+      "Qualify and win: 6× the ante in total. A tie returns 3×. A royal flush pays 105× the ante in total.",
+      "On TON, the ante and the call are each a wallet confirmation (0.005 GRAM, unused part returned).",
     ],
   },
   {
     id: "heads-up",
     name: "Heads-up Hold'em",
     mark: "U",
-    line: "Matched stacks. The winner pays a 2% rake.",
+    line: "You against the house seat. Winner pays a 2% rake.",
     min: "20",
     max: "50,000",
     rules: [
-      "Two players. Matched stacks from 20 to 50,000 RISER.",
-      "The host is the small blind.",
-      "Blinds are 1/20 and 1/10 of the buy-in.",
-      "The winner pays a 2% rake.",
+      "You are the host, playing one hand against the house seat — not against another player. Stake 20 to 50,000 RISER.",
+      "Your two cards are dealt first. Call or check to see the flop, then the turn, then the river and the seat's cards. Fold at any street and lose the stake.",
+      "Best five of seven wins. A win pays 1.96× (the pot less a 2% rake); a tie returns your stake.",
+      "On TON, every street is its own wallet confirmation (0.005 GRAM, unused part returned).",
     ],
   },
   {
     id: "two-seat",
     name: "Two-seat Blackjack",
     mark: "2",
-    line: "Both seats post the same wager.",
+    line: "You play both seats against the dealer.",
     min: "1",
     max: "500,000",
     rules: [
-      "Both seats post the same wager.",
-      "Same rules as blackjack.",
-      "A seat can leave only while the other chair is empty.",
+      "You fund both seats — twice the stake leaves your vault — and play seat A, then seat B, against the one dealer.",
+      "Hit or stand on each seat. No double and no split at this table.",
+      "Each seat is settled against the dealer at the stake; a natural pays 3 to 2.",
+      "On TON, every hit is its own wallet confirmation (0.005 GRAM, unused part returned).",
     ],
   },
 ];

@@ -1,13 +1,25 @@
 // decide.mjs — pure decision logic for chain rotation / committing.
 // No I/O, no @ton imports: unit-tested directly.
 //
-// Contract interface (CovenantHouse.tolk v3):
+// Contract interface (CovenantHouse.tolk v4):
 //   CommitChain op 0x52495309 { commitment: uint256, reveals: uint32 }
 //   Reveal      op 0x5249530A { nonce: uint64, reveal: uint256 }  keeper-only,
-//               settles the oldest pending game FIFO; contract checks
+//               settles the oldest pending entry FIFO; contract checks
 //               H(reveal) == currentCommitment (see chain.mjs for H).
+//               Attach >= 0.02 TON (v4 poker showdowns need ~0.013 gas).
 //
-// CONTRACT RULES (verified against CovenantHouse.tolk v3, 2026-12-18):
+// PENDING ENTRIES (v4): single rounds, session steps and lottery draws
+// share ONE FIFO pending queue, tagged by pendingOf `kind`:
+//   0 single  — a Play round (games 0..6)
+//   1 session — one reveal-needing step of an interactive session
+//               (games 7..11; pendingOf also carries sessionId/action/arg)
+//   2 lottery — a CloseLottery draw
+// The keeper's decisions are deliberately kind-agnostic: every entry is
+// settled by the same Reveal naming the head queryId, one link each, in
+// FIFO order. Kind only changes what a 600s timeout does on-chain (A3)
+// and what the keeper logs/reports in health — never whether to reveal.
+//
+// CONTRACT RULES (verified against CovenantHouse.tolk v4, 2026-12-18):
 //  A1. CommitChain (owner-or-keeper): if no active chain with links left
 //      AND no round pending, the new chain becomes ACTIVE immediately;
 //      otherwise it is stored as the NEXT chain (rejected with
@@ -18,15 +30,22 @@
 //      never replace a live chain. (Owner-only `force` bit replaces the
 //      active chain when nothing is pending — lost-secret recovery; this
 //      keeper never sends force.)
-//  A2. Play requires revealsLeft > pendingCount: every pending round owns
-//      a reserved link, so reveals never run out mid-round and pending
-//      rounds cannot exist without an active chain.
+//  A2. Play, reveal-needing StartSession/SessionAction steps and
+//      CloseLottery all require revealsLeft > pendingCount: every pending
+//      entry (any kind) owns a reserved link, so reveals never run out
+//      mid-entry and pending entries cannot exist without an active chain.
 //  A3. Reveal (keeper-only) must name the head (oldest) pending nonce and
 //      H(reveal) == commitment, else rejected WITHOUT consuming the link.
-//      TimeoutSettle (anyone, after 600s) pays the round's max payout and
-//      also does not consume the link. This keeper advances its local
-//      index only after seeing the on-chain commitment become the reveal
-//      it sent, so a timed-out/rejected reveal reuses the same link.
+//      TimeoutSettle (anyone, after the entry's 600s deadline) also does
+//      not consume the link; what it pays depends on kind:
+//        single  — the round's max payout to the player;
+//        session — the session's reserved max payout to the player;
+//        lottery — no prize is invented: the round REOPENS with entries
+//                  and pot intact.
+//      This keeper advances its local index only after seeing the
+//      on-chain commitment become the reveal it sent, so a
+//      timed-out/rejected reveal reuses the same link for the next entry,
+//      whatever its kind.
 
 /**
  * Decide what to do about chain supply this cycle.
@@ -35,7 +54,7 @@
  * @param {boolean} s.hasActiveChain   on-chain commitment matches a stored chain
  * @param {boolean} s.unknownChain     on-chain commitment matches NO stored chain
  * @param {number|null} s.revealsLeft  reveals left on active chain (null if unknown)
- * @param {number} s.pendingCount      known pending games
+ * @param {number} s.pendingCount      known pending entries (all kinds)
  * @param {boolean} s.hasPreparedChain a generated+persisted next chain exists
  * @param {boolean} s.preparedCommitSent commit already sent/confirmed queued
  * @param {boolean} [s.unknownNextChain] a next chain we don't own is queued
@@ -50,7 +69,7 @@ export function decideChainSupply(s) {
 
   // Unknown on-chain chain with reveals left: someone else's chain (or a
   // lost chain file). Never overwrite it — we cannot reveal for it, and
-  // replacing it mid-flight would break pending games. Alert + wait.
+  // replacing it mid-flight would break pending entries. Alert + wait.
   // If it is exhausted (revealsLeft == 0) we may commit ours.
   if (s.unknownChain && !(s.revealsLeft !== null && s.revealsLeft <= 0)) {
     return { generate: false, commit: false, reason: 'unknown-onchain-chain' };
@@ -60,7 +79,7 @@ export function decideChainSupply(s) {
 
   if (needNow) {
     // No usable chain: generate if needed, commit immediately (even with
-    // pending games — settling them is impossible otherwise).
+    // pending entries — settling them is impossible otherwise).
     return {
       generate: !s.hasPreparedChain,
       commit: true,

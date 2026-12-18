@@ -3,8 +3,7 @@ import { Board } from "@/components/boards";
 import { tableById } from "@/data/tables";
 import { ChainChip } from "@/components/fairness";
 
-/** Tables that settle on TON through the hash-chain house once it and the token are live. */
-const ON_TON = new Set(["roulette", "dice", "slots", "plinko", "keno", "baccarat", "hilo"]);
+/** All twelve tables settle on TON once the house, token and chain are live. */
 
 export function TablePage({ id }: { id: string }) {
   const table = tableById(id);
@@ -22,7 +21,7 @@ export function TablePage({ id }: { id: string }) {
     );
   }
 
-  const onTon = ON_TON.has(table.id);
+  const onTon = true;
 
   return (
     <div className="grid gap-6">
@@ -37,7 +36,7 @@ export function TablePage({ id }: { id: string }) {
         <div className="status-chips" aria-label="Table status">
           <span className={onTon ? "status-chip live" : "status-chip gold"}>
             <span className="dot" aria-hidden="true" />
-            {onTon ? "Settles on TON · fairness chain" : "On this device for now — preview round"}
+            {onTon ? "Settles on TON · fairness chain" : "Preview round"}
           </span>
           {onTon ? <ChainChip /> : null}
           <span className="status-chip gold">

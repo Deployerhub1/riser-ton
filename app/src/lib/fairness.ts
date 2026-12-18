@@ -86,3 +86,46 @@ export function checkBeta(
 ): boolean {
   return deriveBeta(reveal, playerSeed, player, nonce, game, choice) === beta;
 }
+
+/**
+ * Session step beta (v4): hash(cell(reveal, playerSeed, player,
+ * sessionId:uint64, step:uint32, game:uint8, action:uint8, arg:uint16)).
+ * Each step's cards/tiles draw from this beta alone, so a reveal can
+ * never be replayed into a later step.
+ */
+export function deriveSessionBeta(
+  reveal: bigint,
+  playerSeed: bigint,
+  player: Address,
+  sessionId: bigint,
+  step: bigint,
+  game: bigint,
+  action: bigint,
+  arg: bigint,
+): bigint {
+  const cell = beginCell()
+    .storeUint(reveal, 256)
+    .storeUint(playerSeed, 256)
+    .storeAddress(player)
+    .storeUint(sessionId, 64)
+    .storeUint(step, 32)
+    .storeUint(game, 8)
+    .storeUint(action, 8)
+    .storeUint(arg, 16)
+    .endCell();
+  return BigInt(`0x${cell.hash().toString("hex")}`);
+}
+
+export function checkSessionBeta(
+  beta: bigint,
+  reveal: bigint,
+  playerSeed: bigint,
+  player: Address,
+  sessionId: bigint,
+  step: bigint,
+  game: bigint,
+  action: bigint,
+  arg: bigint,
+): boolean {
+  return deriveSessionBeta(reveal, playerSeed, player, sessionId, step, game, action, arg) === beta;
+}

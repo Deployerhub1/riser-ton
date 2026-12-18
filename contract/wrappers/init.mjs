@@ -1,6 +1,6 @@
 import { beginCell } from '@ton/core';
 
-// Initial HouseStorage cell (v3). Layout MUST match
+// Initial HouseStorage cell (v4). Layout MUST match
 // contracts/CovenantHouse.tolk:
 //   root:     owner, keeper, ^Config, ^Counters, ^Maps, ^Chain
 //             keeper defaults to owner at deploy (SetKeeper to change).
@@ -12,8 +12,16 @@ import { beginCell } from '@ton/core';
 //             deadPending, pendingCount, headNonce, tailNonce
 //   Maps:     vault, pending, lastSettlement (empty maps = 0 bit each)
 //   Chain:    commitment, revealsLeft, totalReveals, active,
-//             nextCommitment, nextReveals, nextSet (all zero/false:
-//             no chain until the first CommitChain)
+//             nextCommitment, nextReveals, nextSet, ^V4
+//   V4:       ^V4Counters, ^Chapel, ^Maps2, ^Maps3
+//   V4Counters: sessionNonce, sessionCount, lockNonce, lockedTotal,
+//             totalWeighted, rewardPerWeight, stakerUndistributed
+//   Chapel:   lotteryPot, lotteryCarry, lotteryRound (=1), lotteryState,
+//             lotteryCloseTime, lotteryTotalScrolls, lotteryEntryCount,
+//             lotteryHead, lotteryTail, lotteryEntryNonce,
+//             lastWinnerEntryId, lastPrize
+//   Maps2:    sessions, locks, lockHeads, stakeAccts (empty)
+//   Maps3:    faith, scrolls, lotteryEntries, lotteryEntryOf (empty)
 export function houseInitData({ owner, keeper = owner }) {
   const config = beginCell()
     .storeAddress(owner) // jettonMaster placeholder
@@ -40,6 +48,47 @@ export function houseInitData({ owner, keeper = owner }) {
     .storeBit(false) // pending: empty map
     .storeBit(false) // lastSettlement: empty map
     .endCell();
+  const v4Counters = beginCell()
+    .storeUint(0, 64) // sessionNonce
+    .storeUint(0, 32) // sessionCount
+    .storeUint(0, 64) // lockNonce
+    .storeCoins(0n) //   lockedTotal
+    .storeCoins(0n) //   totalWeighted
+    .storeUint(0n, 256) // rewardPerWeight
+    .storeCoins(0n) //   stakerUndistributed
+    .endCell();
+  const chapel = beginCell()
+    .storeCoins(0n) //   lotteryPot
+    .storeCoins(0n) //   lotteryCarry
+    .storeUint(1, 64) // lotteryRound starts at 1
+    .storeUint(0, 8) //  lotteryState: open
+    .storeUint(0, 64) // lotteryCloseTime
+    .storeUint(0, 64) // lotteryTotalScrolls
+    .storeUint(0, 32) // lotteryEntryCount
+    .storeUint(0, 64) // lotteryHead
+    .storeUint(0, 64) // lotteryTail
+    .storeUint(0, 64) // lotteryEntryNonce
+    .storeUint(0, 64) // lastWinnerEntryId
+    .storeCoins(0n) //   lastPrize
+    .endCell();
+  const maps2 = beginCell()
+    .storeBit(false) // sessions
+    .storeBit(false) // locks
+    .storeBit(false) // lockHeads
+    .storeBit(false) // stakeAccts
+    .endCell();
+  const maps3 = beginCell()
+    .storeBit(false) // faith
+    .storeBit(false) // scrolls
+    .storeBit(false) // lotteryEntries
+    .storeBit(false) // lotteryEntryOf
+    .endCell();
+  const v4 = beginCell()
+    .storeRef(v4Counters)
+    .storeRef(chapel)
+    .storeRef(maps2)
+    .storeRef(maps3)
+    .endCell();
   const chain = beginCell()
     .storeUint(0n, 256) // commitment
     .storeUint(0, 32) //   revealsLeft
@@ -48,6 +97,7 @@ export function houseInitData({ owner, keeper = owner }) {
     .storeUint(0n, 256) // nextCommitment
     .storeUint(0, 32) //   nextReveals
     .storeBit(false) //    nextSet
+    .storeRef(v4)
     .endCell();
   return beginCell()
     .storeAddress(owner)

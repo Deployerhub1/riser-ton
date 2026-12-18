@@ -5,6 +5,7 @@ import {
   hashValue,
   generateChain,
   verifyChain,
+  buildCommitmentIndex,
   findNextIndex,
   revealsLeft,
   chainToJSON,
@@ -112,10 +113,33 @@ test('restart position-finding from on-chain commitment', () => {
   assert.equal(findNextIndex(chain, generateChain(N).commitment), -1);
 });
 
-test('full-size chain (10000) generates and verifies', () => {
-  const chain = generateChain(10000);
+test('commitment index map: O(1) position lookup, cached per chain object', () => {
+  const chain = generateChain(100);
+  const index = buildCommitmentIndex(chain);
+  assert.equal(index.size, 101); // commitment + every reveal
+  assert.equal(index.get(chain.commitment.toString('hex')), 0);
+  assert.equal(index.get(chain.reveals[0].toString('hex')), 1);
+  assert.equal(index.get(chain.reveals[99].toString('hex')), 100);
+  assert.equal(index.get(randomBytes(32).toString('hex')), undefined);
+  // Cached: same Map instance on repeat calls, and findNextIndex uses it.
+  assert.equal(buildCommitmentIndex(chain), index);
+  assert.equal(findNextIndex(chain, chain.reveals[41]), 42);
+  assert.equal(findNextIndex(chain, chain.commitment), 0);
+  assert.equal(findNextIndex(chain, randomBytes(32)), -1);
+  // A reloaded copy of the same chain gets its own (equal) index.
+  const restored = chainFromJSON(chainToJSON(chain));
+  assert.notEqual(buildCommitmentIndex(restored), index);
+  assert.equal(findNextIndex(restored, restored.reveals[41]), 42);
+});
+
+test('full-size chain (50000, v4 default) generates, verifies, indexes', () => {
+  const chain = generateChain(50000);
   assert.equal(verifyChain(chain), true);
-  assert.equal(findNextIndex(chain, chain.reveals[9999]), 10000);
+  assert.equal(buildCommitmentIndex(chain).size, 50001);
+  assert.equal(findNextIndex(chain, chain.commitment), 0);
+  assert.equal(findNextIndex(chain, chain.reveals[24999]), 25000);
+  assert.equal(findNextIndex(chain, chain.reveals[49999]), 50000);
+  assert.equal(revealsLeft(chain, 50000), 0);
 });
 
 test('hex JSON roundtrip preserves chain', () => {

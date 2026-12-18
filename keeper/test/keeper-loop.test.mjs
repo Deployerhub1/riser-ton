@@ -1,21 +1,23 @@
 // End-to-end keeper loop tests against an in-memory fake house.
-// The fake implements CovenantHouse v3 semantics:
+// The fake implements CovenantHouse v4 semantics:
 //   CommitChain {commitment, reveals}: active immediately if no live chain
 //     and nothing pending, else queued as next (rejected if next already
 //     set); next activates when current exhausts with nothing pending.
 //   Reveal {nonce, reveal}: settles oldest pending iff H(reveal) ==
 //     commitment; otherwise rejected, link NOT consumed. H = cell hash
 //     via src/chain.mjs hashValue (cross-checked vs @ton/core separately).
+//   Pending entries are kind-tagged (0 single / 1 session / 2 lottery)
+//   in ONE FIFO queue; pendingOf returns the full v4 14-field tuple.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Address, TupleReader } from '@ton/core';
+import { Address, TupleBuilder, TupleReader } from '@ton/core';
 import { Keeper } from '../src/keeper.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { hashValue, bigintToBytes32, bytes32ToBigint } from '../src/chain.mjs';
-import { OP } from '../src/ton.mjs';
+import { OP, PENDING_KIND } from '../src/ton.mjs';
 
 const HOUSE = '0QDEPXQOWVXQcpMKCN8IDArpMDYoCkpTpWsXXRgiT6n2yUVk';
 
@@ -29,14 +31,35 @@ class FakeHouse {
     this.nextReveals = 0;
     this.nextSet = false;
     this.nonce = 0n;
-    this.pending = new Set();
+    this.pending = new Map(); // queryId -> {kind, sessionId, action, arg, game, deadline}
     this.sends = [];
-    this.reclaimRaceOnce = false; // next reveal: game vanishes, link kept
+    this.reclaimRaceOnce = false; // next reveal: entry vanishes, link kept
   }
-  play() {
+  play(opts = {}) {
     this.nonce += 1n;
-    this.pending.add(this.nonce);
+    this.pending.set(this.nonce, {
+      kind: opts.kind ?? PENDING_KIND.Single,
+      sessionId: BigInt(opts.sessionId ?? 0),
+      action: opts.action ?? 0,
+      arg: opts.arg ?? 0,
+      game: opts.game ?? (opts.kind === PENDING_KIND.Session ? 8 : 0),
+      choice: opts.choice ?? 0,
+      stake: BigInt(opts.stake ?? 1_000_000_000),
+      maxPayout: BigInt(opts.maxPayout ?? 2_000_000_000),
+      deadline: BigInt(opts.deadline ?? Math.floor(Date.now() / 1000) + 600),
+    });
     return this.nonce;
+  }
+  sessionStep(opts = {}) {
+    return this.play({ kind: PENDING_KIND.Session, sessionId: 7, action: 1, ...opts });
+  }
+  lotteryDraw(opts = {}) {
+    return this.play({ kind: PENDING_KIND.Lottery, stake: 0, maxPayout: 0, ...opts });
+  }
+  oldestPending() {
+    return this.pending.size
+      ? [...this.pending.keys()].sort((a, b) => (a < b ? -1 : 1))[0]
+      : 0n;
   }
   async runMethodWithError(_addr, name, stack = []) {
     const int = (v) => new TupleReader([{ type: 'int', value: BigInt(v) }]);
@@ -46,9 +69,7 @@ class FakeHouse {
       case 'revealsLeft': return { exit_code: 0, stack: int(this.revealsLeft) };
       case 'keeper': return { exit_code: -13, stack: int(0) }; // getter absent
       case 'chainData': {
-        const head = this.pending.size
-          ? [...this.pending].sort((a, b) => (a < b ? -1 : 1))[0]
-          : 0n;
+        const head = this.oldestPending();
         return {
           exit_code: 0,
           stack: new TupleReader([
@@ -65,20 +86,45 @@ class FakeHouse {
         };
       }
       case 'pendingOf': {
+        // Full v4 tuple: (found, player?, stake, game, choice, deadline,
+        // playerSeed, attached, maxPayout, linkIndex, kind, sessionId,
+        // action, arg). Not-found returns found:false + zeros.
         const q = stack[0].value;
-        return { exit_code: 0, stack: int(this.pending.has(q) ? -1n : 0n) };
+        const e = this.pending.get(q);
+        const b = new TupleBuilder();
+        if (!e) {
+          b.writeBoolean(false);
+          b.writeAddress(null);
+          for (let i = 0; i < 12; i++) b.writeNumber(0n);
+        } else {
+          b.writeBoolean(true);
+          b.writeAddress(Address.parse(HOUSE));
+          b.writeNumber(e.stake);
+          b.writeNumber(BigInt(e.game));
+          b.writeNumber(BigInt(e.choice));
+          b.writeNumber(e.deadline);
+          b.writeNumber(12345n); // playerSeed
+          b.writeNumber(5_000_000n); // attached
+          b.writeNumber(e.maxPayout);
+          b.writeNumber(0n); // linkIndex
+          b.writeNumber(BigInt(e.kind));
+          b.writeNumber(e.sessionId);
+          b.writeNumber(BigInt(e.action));
+          b.writeNumber(BigInt(e.arg));
+        }
+        return { exit_code: 0, stack: new TupleReader(b.build()) };
       }
       default: return { exit_code: -13, stack: int(0) };
     }
   }
   async getBalance() { return 1_000_000_000n; }
-  applySend(body) {
+  applySend(body, value) {
     const s = body.beginParse();
     const op = s.loadUint(32);
     if (op === OP.CommitChain) {
       const commitment = s.loadUintBig(256);
       const reveals = s.loadUint(32);
-      this.sends.push({ op: 'commit', reveals });
+      this.sends.push({ op: 'commit', reveals, value });
       if ((!this.active || this.revealsLeft === 0) && this.pending.size === 0) {
         this.commitment = commitment;
         this.revealsLeft = reveals;
@@ -94,13 +140,13 @@ class FakeHouse {
     if (op === OP.Reveal) {
       const nonce = s.loadUintBig(64);
       const reveal = s.loadUintBig(256);
-      this.sends.push({ op: 'reveal', nonce });
+      this.sends.push({ op: 'reveal', nonce, value });
       if (this.reclaimRaceOnce) {
         this.reclaimRaceOnce = false;
         this.pending.delete(nonce); // reclaimed before reveal landed
         return; // reveal rejected: commitment unchanged, link not consumed
       }
-      const oldest = [...this.pending].sort((a, b) => (a < b ? -1 : 1))[0];
+      const oldest = this.oldestPending();
       const h = bytes32ToBigint(hashValue(bigintToBytes32(reveal)));
       if (nonce === oldest && h === this.commitment && this.revealsLeft > 0) {
         this.pending.delete(nonce);
@@ -142,7 +188,8 @@ function makeKeeper(house, chainFile, overrides = {}) {
     secretKey: Buffer.alloc(64),
     opened: {
       getSeqno: async () => house.sends.length,
-      sendTransfer: async ({ messages }) => house.applySend(messages[0].body),
+      sendTransfer: async ({ messages }) =>
+        house.applySend(messages[0].body, messages[0].info.value.coins),
     },
   };
   return new Keeper(config, { client: house, wallet });
@@ -206,18 +253,18 @@ test('restart recovery: new process finds position from on-chain commitment', as
   assert.equal(house.sends.filter((s) => s.op === 'commit').length, 1);
 });
 
-test('timeout-settle race: link not consumed, reused for the next game', async () => {
+test('timeout-settle race (session step): link not consumed, reused for the next entry', async () => {
   const house = new FakeHouse();
   const keeper = makeKeeper(house, tmpChainFile());
   await keeper.runOnce();
-  house.play();
+  house.sessionStep(); // session timeout pays reserved max on-chain, entry gone
   house.reclaimRaceOnce = true;
   await keeper.runOnce(); // reveal times out, game gone, link kept
   assert.equal(house.revealsLeft, 20);
   assert.equal(house.pending.size, 0);
 
-  house.play();
-  await keeper.runOnce(); // same link settles this game
+  house.lotteryDraw();
+  await keeper.runOnce(); // same link settles this lottery draw
   assert.equal(house.pending.size, 0);
   assert.equal(house.revealsLeft, 19);
 });
@@ -229,14 +276,17 @@ test('rotation: low reveals commits next chain (queued), activates at exhaustion
   for (let i = 0; i < 16; i++) house.play();
   await keeper.runOnce(); // settle 16 -> 4 left (< rotateBelow 5)
   assert.equal(house.revealsLeft, 4);
-  await keeper.runOnce(); // generate + commit next: queued, active untouched
+  let health = await keeper.runOnce(); // generate + commit next: queued, active untouched
   assert.equal(house.sends.filter((s) => s.op === 'commit').length, 2);
   assert.equal(house.nextSet, true);
+  assert.equal(health.nextChainQueued, true);
+  assert.equal(health.unknownNextChain, false);
   assert.equal(house.revealsLeft, 4);
   for (let i = 0; i < 4; i++) house.play();
-  await keeper.runOnce(); // settle last 4 -> next chain activates
+  health = await keeper.runOnce(); // settle last 4 -> next chain activates
   assert.equal(house.pending.size, 0);
   assert.equal(house.nextSet, false);
+  assert.equal(health.nextChainQueued, false);
   assert.equal(house.revealsLeft, 20);
   house.play();
   await keeper.runOnce();
@@ -291,4 +341,120 @@ test('unknown on-chain chain: keeper refuses to overwrite or reveal', async () =
   assert.equal(house.sends.length, 0);
   assert.equal(health.unknownChain, true);
   assert.equal(health.ok, false);
+});
+
+test('mixed FIFO: session/single/lottery/session settle oldest-first, one link each', async () => {
+  const house = new FakeHouse();
+  const keeper = makeKeeper(house, tmpChainFile());
+  await keeper.runOnce(); // commit 20
+  house.sessionStep({ sessionId: 11, action: 0 }); // deal step, nonce 1
+  house.play(); // single round, nonce 2
+  house.lotteryDraw(); // lottery draw, nonce 3
+  house.sessionStep({ sessionId: 12, action: 5, arg: 17, game: 7 }); // mines pick, nonce 4
+  const health = await keeper.runOnce();
+  assert.equal(house.pending.size, 0);
+  assert.equal(house.revealsLeft, 16); // exactly one link per entry, any kind
+  assert.deepEqual(
+    house.sends.filter((s) => s.op === 'reveal').map((s) => s.nonce),
+    [1n, 2n, 3n, 4n],
+  );
+  assert.equal(health.pendingSeen, 0);
+  assert.deepEqual(health.pendingByKind, { single: 0, session: 0, lottery: 0, unknown: 0 });
+  assert.equal(health.pendingByKindComplete, true);
+  assert.equal(health.headNonce, null);
+  assert.equal(health.headKind, null);
+  assert.equal(health.headDeadline, null);
+  assert.equal(health.secondsToHeadTimeout, null);
+  assert.equal(health.nextChainQueued, false);
+});
+
+test('health: pendingByKind + head kind/deadline/seconds-to-timeout (dry-run, nothing revealed)', async () => {
+  const house = new FakeHouse();
+  const keeper = makeKeeper(house, tmpChainFile(), { dryRun: true });
+  const headDeadline = Math.floor(Date.now() / 1000) + 300;
+  house.sessionStep({ sessionId: 21, action: 1, deadline: headDeadline }); // head
+  house.play();
+  house.play();
+  house.lotteryDraw();
+  const health = await keeper.runOnce();
+  assert.equal(house.sends.length, 0); // dry-run reveals nothing
+  assert.equal(health.pendingSeen, 4);
+  assert.deepEqual(health.pendingByKind, { single: 2, session: 1, lottery: 1, unknown: 0 });
+  assert.equal(health.pendingByKindComplete, true);
+  assert.equal(health.headNonce, '1');
+  assert.equal(health.headKind, PENDING_KIND.Session);
+  assert.equal(health.headKindName, 'session');
+  assert.equal(health.headDeadline, headDeadline);
+  assert.ok(health.secondsToHeadTimeout <= 300 && health.secondsToHeadTimeout >= 290);
+  assert.equal(health.nextChainQueued, false);
+});
+
+test('health: lottery head is reported as kind 2 with its deadline', async () => {
+  const house = new FakeHouse();
+  const keeper = makeKeeper(house, tmpChainFile(), { dryRun: true });
+  const headDeadline = Math.floor(Date.now() / 1000) + 600;
+  house.lotteryDraw({ deadline: headDeadline });
+  house.sessionStep();
+  const health = await keeper.runOnce();
+  assert.deepEqual(health.pendingByKind, { single: 0, session: 1, lottery: 1, unknown: 0 });
+  assert.equal(health.headKind, PENDING_KIND.Lottery);
+  assert.equal(health.headKindName, 'lottery');
+  assert.equal(health.headDeadline, headDeadline);
+  assert.ok(health.secondsToHeadTimeout <= 600 && health.secondsToHeadTimeout >= 590);
+});
+
+test('unknown pending kind: counted as unknown, still revealed FIFO', async () => {
+  const house = new FakeHouse();
+  const keeper = makeKeeper(house, tmpChainFile());
+  await keeper.runOnce(); // commit
+  house.play({ kind: 7 }); // future kind the keeper does not know
+  house.play();
+  const health = await keeper.runOnce();
+  assert.equal(house.pending.size, 0); // both settled, oldest first
+  assert.deepEqual(
+    house.sends.filter((s) => s.op === 'reveal').map((s) => s.nonce),
+    [1n, 2n],
+  );
+  assert.equal(health.pendingSeen, 0);
+});
+
+test('attach: every keeper send carries >= 0.02 TON (default and floor config)', async () => {
+  const house = new FakeHouse();
+  const keeper = makeKeeper(house, tmpChainFile());
+  await keeper.runOnce(); // commit
+  house.sessionStep();
+  house.lotteryDraw();
+  await keeper.runOnce(); // reveals
+  assert.ok(house.sends.length >= 3);
+  for (const send of house.sends) {
+    assert.ok(send.value >= 20_000_000n, `${send.op} attached ${send.value} < 0.02 TON`);
+  }
+
+  // Exactly at the floor is accepted and sent as exactly 0.02 TON.
+  const house2 = new FakeHouse();
+  const floorKeeper = makeKeeper(house2, tmpChainFile(), { msgValueTon: 0.02 });
+  await floorKeeper.runOnce();
+  house2.play();
+  await floorKeeper.runOnce();
+  assert.ok(house2.sends.length >= 2);
+  for (const send of house2.sends) assert.equal(send.value, 20_000_000n);
+});
+
+test('enumeration skips settled gaps (non-head timeout) and counts kinds correctly', async () => {
+  const house = new FakeHouse();
+  const keeper = makeKeeper(house, tmpChainFile());
+  await keeper.runOnce(); // commit
+  house.play(); // 1 single
+  house.sessionStep(); // 2 session — will timeout-settle out of order
+  house.lotteryDraw(); // 3 lottery
+  house.pending.delete(2n); // non-head entry gone, gap in the queue
+  const health = await keeper.runOnce(); // reveals 1 then 3, FIFO across the gap
+  assert.equal(house.pending.size, 0);
+  assert.deepEqual(
+    house.sends.filter((s) => s.op === 'reveal').map((s) => s.nonce),
+    [1n, 3n],
+  );
+  assert.equal(house.revealsLeft, 18);
+  assert.equal(health.pendingSeen, 0);
+  assert.equal(health.pendingByKindComplete, true);
 });

@@ -3,15 +3,18 @@ import { Address, beginCell, Dictionary, type Cell } from "@ton/core";
 import { readAccount, runGetter, stackAddresses, stackInts, type StackValue } from "@/lib/reads";
 import type { useTonConnectUI } from "@tonconnect/ui-react";
 import {
+  ACTION,
   encodeChoice,
   friendlyAddress,
   GAME_IDS,
   HOUSE_ADDRESS,
+  isSessionTable,
   NETWORK,
   OPCODES,
   OWNER_ADDRESS,
   PLAY_ATTACH,
   REVEAL_TIMEOUT_SECONDS,
+  SESSION_ATTACH,
   sameAddress,
   parseAddress,
   picksMask,
@@ -70,6 +73,72 @@ export type RoundVerification = {
   timedOut: boolean;
 };
 
+/** One active interactive session (games 7-11), read from sessionOf. Raw = smallest RISER units. */
+export type SessionState = {
+  id: string;
+  game: number;
+  /** 0 = waiting for the house reveal, 1 = your move. */
+  phase: number;
+  stakeRaw: string;
+  wageredRaw: string;
+  reservedRaw: string;
+  step: number;
+  /** Unix seconds. Your-move deadline when phase is 1. */
+  deadline: number;
+  pendingQueryId: string;
+  dealtMask: string;
+  cardsA: string;
+  cardsB: string;
+  dealer: string;
+  board: string;
+  flags: number;
+  openedMask: string;
+  safeCount: number;
+  playerSeed: string | null;
+  lastBeta: string | null;
+  lastReveal: string | null;
+};
+
+/** One covenant lock or pilgrimage, read by walking locksOf -> lockOf. */
+export type LockRow = {
+  id: string;
+  amountRaw: string;
+  /** 0 = stake lock, 1 = pilgrimage. */
+  kind: number;
+  days: number;
+  weightX100: number;
+  faith: string;
+  start: number;
+  unlock: number;
+};
+
+export type LotteryState = {
+  round: string;
+  /** 0 = open for entries, 1 = closed, draw reveal queued. */
+  state: number;
+  potRaw: string;
+  carryRaw: string;
+  totalScrolls: string;
+  entryCount: number;
+  closeTime: number;
+  lastWinnerEntryId: string;
+  lastPrizeRaw: string;
+  lastWinner: string | null;
+  lastWinnerScrolls: string | null;
+  myScrolls: string | null;
+};
+
+/** What this browser sent for the latest session step, so its reveal can be checked. */
+export type StepProof = {
+  sessionId: string | null;
+  step: number;
+  action: number;
+  arg: number;
+  game: number;
+  seed: string;
+  commitmentBefore: string | null;
+};
+
 type FloorState = {
   booted: boolean;
   account: string | null;
@@ -101,6 +170,20 @@ type FloorState = {
   deadPending: string | null;
   pendingRound: PendingRound | null;
   lastVerification: RoundVerification | null;
+  // v4 house figures (houseData fields 23-30)
+  sessionCount: number | null;
+  lockedTotal: string | null;
+  totalWeighted: string | null;
+  stakerUndistributed: string | null;
+  // v4 per-player state, always read from the house (never this device)
+  session: SessionState | null;
+  locks: LockRow[];
+  faith: string | null;
+  scrolls: string | null;
+  claimable: string | null;
+  weighted: string | null;
+  lottery: LotteryState | null;
+  stepProof: StepProof | null;
   houseJettonWallet: string | null;
   houseRead: HouseRead;
   notice: Notice;
@@ -118,6 +201,17 @@ type FloorState = {
   withdrawHouseTon: (amount: string) => Promise<void>;
   setKeeper: (keeper: string) => Promise<void>;
   timeoutSettle: (queryId: string) => Promise<void>;
+  refreshV4: () => Promise<void>;
+  startSession: (table: TableId, stake: number) => Promise<boolean>;
+  sessionAction: (action: number, arg?: number) => Promise<boolean>;
+  closeAbandoned: (player?: string) => Promise<boolean>;
+  lockRiser: (amount: string, days: number, kind: "stake" | "pilgrimage") => Promise<boolean>;
+  unlockRiser: (lockId: string) => Promise<boolean>;
+  claimStaker: () => Promise<boolean>;
+  distributeStaker: () => Promise<boolean>;
+  tithe: (paidScrolls: number) => Promise<boolean>;
+  lotteryEnter: (scrolls: number, mode: number) => Promise<boolean>;
+  closeLottery: () => Promise<boolean>;
   playOnChain: (
     table: TableId,
     mark: string,
@@ -308,6 +402,11 @@ export type PendingRead = {
   deadline: number | null;
   playerSeed: bigint | null;
   maxPayout: bigint;
+  /** v4: 0 single round, 1 session step, 2 lottery draw. */
+  kind: number;
+  sessionId: bigint;
+  action: number;
+  arg: number;
 };
 
 /**
@@ -330,11 +429,15 @@ export async function readPending(queryId: bigint): Promise<PendingRead | null> 
     deadline: Number(ints[4]),
     playerSeed: ints[5],
     maxPayout: ints[7],
+    kind: Number(ints[9] ?? 0n),
+    sessionId: ints[10] ?? 0n,
+    action: Number(ints[11] ?? 0n),
+    arg: Number(ints[12] ?? 0n),
   };
 }
 
 /** The fairness chain head right now, hex, or null when none is committed. */
-async function readChainCommitment(house: Address): Promise<string | null> {
+export async function readChainCommitment(house: Address): Promise<string | null> {
   const ints = stackInts(await runGetter(house, "chainCommitment"));
   const value = ints.length ? ints[ints.length - 1] : 0n;
   return value === 0n ? null : uint256Hex(value);
@@ -352,9 +455,111 @@ async function readKeeper(house: Address): Promise<string | null> {
   return keeper ? friendlyAddress(keeper) : null;
 }
 
+/** The player's active session, or null. sessionOf stack order is exact (opcodes.ts). */
+export async function readSession(account: string): Promise<SessionState | null> {
+  const house = houseAddress();
+  const player = parseAddress(account);
+  if (!house || !player) return null;
+  const ints = stackInts(await runGetter(house, "sessionOf", [player]));
+  if (ints.length < 21 || ints[0] === 0n) return null;
+  const hex = (v: bigint) => (v === 0n ? null : uint256Hex(v));
+  return {
+    id: ints[1].toString(),
+    game: Number(ints[2]),
+    phase: Number(ints[3]),
+    stakeRaw: ints[4].toString(),
+    wageredRaw: ints[5].toString(),
+    reservedRaw: ints[6].toString(),
+    step: Number(ints[7]),
+    deadline: Number(ints[8]),
+    pendingQueryId: ints[9].toString(),
+    dealtMask: ints[10].toString(),
+    cardsA: ints[11].toString(),
+    cardsB: ints[12].toString(),
+    dealer: ints[13].toString(),
+    board: ints[14].toString(),
+    flags: Number(ints[15]),
+    openedMask: ints[16].toString(),
+    safeCount: Number(ints[17]),
+    playerSeed: hex(ints[18]),
+    lastBeta: hex(ints[19]),
+    lastReveal: hex(ints[20]),
+  };
+}
+
+/** All of a player's locks: locksOf head, then lockOf(...).next to the tail. */
+export async function readLocks(account: string): Promise<LockRow[]> {
+  const house = houseAddress();
+  const player = parseAddress(account);
+  if (!house || !player) return [];
+  const head = stackInts(await runGetter(house, "locksOf", [player]));
+  if (head.length < 4 || head[0] === 0n) return [];
+  const rows: LockRow[] = [];
+  let id = head[1];
+  // Cap the walk so a broken list can never spin the page forever.
+  for (let guard = 0; id !== 0n && guard < 200; guard += 1) {
+    const stack = await runGetter(house, "lockOf", [id]);
+    const ints = stackInts(stack);
+    if (ints.length < 10 || ints[0] === 0n) break;
+    rows.push({
+      id: id.toString(),
+      amountRaw: ints[1].toString(),
+      kind: Number(ints[2]),
+      days: Number(ints[3]),
+      weightX100: Number(ints[4]),
+      faith: ints[5].toString(),
+      start: Number(ints[6]),
+      unlock: Number(ints[7]),
+    });
+    id = ints[9];
+  }
+  return rows;
+}
+
+export async function readLottery(account: string | null): Promise<LotteryState | null> {
+  const house = houseAddress();
+  if (!house) return null;
+  const ints = stackInts(await runGetter(house, "lotteryData"));
+  if (ints.length < 11) return null;
+  const out: LotteryState = {
+    round: ints[0].toString(),
+    state: Number(ints[1]),
+    potRaw: ints[2].toString(),
+    carryRaw: ints[3].toString(),
+    totalScrolls: ints[4].toString(),
+    entryCount: Number(ints[5]),
+    closeTime: Number(ints[8]),
+    lastWinnerEntryId: ints[9].toString(),
+    lastPrizeRaw: ints[10].toString(),
+    lastWinner: null,
+    lastWinnerScrolls: null,
+    myScrolls: null,
+  };
+  if (ints[9] !== 0n) {
+    try {
+      const stack = await runGetter(house, "lotteryEntry", [ints[9]]);
+      const entryInts = stackInts(stack);
+      const winner = stackAddresses(stack)[0];
+      if (entryInts.length >= 4 && entryInts[0] !== 0n) {
+        out.lastWinner = winner ? friendlyAddress(winner) : null;
+        out.lastWinnerScrolls = entryInts[2].toString();
+      }
+    } catch { /* last winner is decoration; the pot figures already read */ }
+  }
+  const player = parseAddress(account);
+  if (player) {
+    try {
+      const mine = stackInts(await runGetter(house, "lotteryEntryOf", [player]));
+      out.myScrolls = mine.length >= 3 && mine[0] !== 0n ? mine[2].toString() : "0";
+    } catch { /* keep null = unread */ }
+  }
+  return out;
+}
+
 /* Pending round + last verification survive a reload on this device. */
 const PENDING_KEY = "riser.pendingRound";
 const VERIFY_KEY = "riser.lastVerification";
+const STEP_KEY = "riser.lastStepProof";
 
 function loadStored<T>(key: string): T | null {
   try {
@@ -451,6 +656,10 @@ async function readHouseByGetters(house: Address, next: Partial<FloorState>) {
   next.revealsLeft = await readRevealsLeft(house).catch(() => null);
   next.chainActive = next.chainCommitment != null && (next.revealsLeft ?? 0) > 0;
   next.nextChainSet = (await readInt(house, "nextChainSet").catch(() => 0n)) !== 0n;
+  next.sessionCount = Number(await readInt(house, "activeSessionCount").catch(() => 0n));
+  next.lockedTotal = formatUnits(await readInt(house, "lockedTotal").catch(() => 0n));
+  next.totalWeighted = formatUnits(await readInt(house, "totalWeighted").catch(() => 0n));
+  next.stakerUndistributed = formatUnits(await readInt(house, "stakerUndistributed").catch(() => 0n));
 }
 
 /* ------------------------------------------------------------------ */
@@ -485,6 +694,18 @@ export const useFloor = create<FloorState>((set, get) => ({
   deadPending: null,
   pendingRound: loadStored<PendingRound>(PENDING_KEY),
   lastVerification: loadStored<RoundVerification>(VERIFY_KEY),
+  sessionCount: null,
+  lockedTotal: null,
+  totalWeighted: null,
+  stakerUndistributed: null,
+  session: null,
+  locks: [],
+  faith: null,
+  scrolls: null,
+  claimable: null,
+  weighted: null,
+  lottery: null,
+  stepProof: loadStored<StepProof>(STEP_KEY),
   houseJettonWallet: null,
   houseRead: HOUSE_ADDRESS ? "reading" : "not-deployed",
   notice: { tone: "idle", text: "" },
@@ -503,6 +724,12 @@ export const useFloor = create<FloorState>((set, get) => ({
       walletRiser: null,
       vault: null,
       vaultRaw: null,
+      session: null,
+      locks: [],
+      faith: null,
+      scrolls: null,
+      claimable: null,
+      weighted: null,
       notice: account
         ? { tone: "ok", text: `Wallet connected on TON ${NETWORK}.` }
         : get().notice,
@@ -535,6 +762,12 @@ export const useFloor = create<FloorState>((set, get) => ({
       walletRiser: null,
       vault: null,
       vaultRaw: null,
+      session: null,
+      locks: [],
+      faith: null,
+      scrolls: null,
+      claimable: null,
+      weighted: null,
       notice: { tone: "idle", text: "Disconnected. Connect opens the wallet picker again." },
     });
   },
@@ -565,6 +798,17 @@ export const useFloor = create<FloorState>((set, get) => ({
       nextReveals: null,
       pendingCount: null,
       deadPending: null,
+      sessionCount: null,
+      lockedTotal: null,
+      totalWeighted: null,
+      stakerUndistributed: null,
+      session: null,
+      locks: [],
+      faith: null,
+      scrolls: null,
+      claimable: null,
+      weighted: null,
+      lottery: null,
       houseJettonWallet: null,
       vault: null,
       vaultRaw: null,
@@ -607,7 +851,9 @@ export const useFloor = create<FloorState>((set, get) => ({
       // walletSet, houseJettonWallet, deadSet, dead, bank, burned,
       // nonce, stakerPot, buybackBalance, reserved, deadPending,
       // chainActive, chainCommitment, revealsLeft, nextChainSet,
-      // nextCommitment, nextReveals, pendingCount, headNonce).
+      // nextCommitment, nextReveals, pendingCount, headNonce,
+      // sessionCount, lockedTotal, totalWeighted, stakerUndistributed,
+      // lotteryPot, lotteryRound, lotteryState, lotteryTotalScrolls).
       // The keeper, commitment and reveals-left are
       // then confirmed through their own getters, and if houseData
       // ever answers in a shape we do not know, the desk falls back
@@ -649,6 +895,17 @@ export const useFloor = create<FloorState>((set, get) => ({
         next.nextReveals = Number(read.int());
         next.pendingCount = Number(read.int());
         read.int(); // headNonce
+        // v4 fields 23-30 (absent on an older house: keep nulls then).
+        try {
+          next.sessionCount = Number(read.int());
+          next.lockedTotal = formatUnits(read.int());
+          next.totalWeighted = formatUnits(read.int());
+          next.stakerUndistributed = formatUnits(read.int());
+          read.int(); // lotteryPot (read in full by refreshV4)
+          read.int(); // lotteryRound
+          read.int(); // lotteryState
+          read.int(); // lotteryTotalScrolls
+        } catch { /* older house shape */ }
       } catch {
         await readHouseByGetters(house, next);
       }
@@ -691,6 +948,7 @@ export const useFloor = create<FloorState>((set, get) => ({
         }
       }
       set(next);
+      await get().refreshV4();
     } catch {
       // Deployed-or-unknown, but reading failed. Say so honestly and
       // keep the last good figures if we have them.
@@ -887,8 +1145,8 @@ export const useFloor = create<FloorState>((set, get) => ({
     const sent = await houseMessage(
       get,
       set,
-      "Claim the maximum payout for that round. The house did not reveal in time, so the round pays its maximum into the vault.",
-      PLAY_ATTACH,
+      "Claim the maximum payout. The house did not reveal in time, so it pays its maximum into your vault. 0.02 GRAM is attached for gas and the unused part comes back.",
+      "0.02",
       beginCell().storeUint(OPCODES.TimeoutSettle, 32).storeUint(BigInt(text), 64).endCell(),
     );
     // When this round is the one on screen, the play watcher is
@@ -927,6 +1185,307 @@ export const useFloor = create<FloorState>((set, get) => ({
         /* keep watching; one failed read settles nothing */
       }
     }
+  },
+
+
+  refreshV4: async () => {
+    const house = houseAddress();
+    const account = get().account;
+    if (!house || get().houseRead !== "live") return;
+    const next: Partial<FloorState> = {};
+    try {
+      next.lottery = await readLottery(account);
+    } catch { /* keep the last good lottery read */ }
+    if (account) {
+      const player = Address.parse(account);
+      try { next.session = await readSession(account); } catch { /* keep last */ }
+      try { next.locks = await readLocks(account); } catch { /* keep last */ }
+      try { next.faith = (await readInt(house, "faithOf", [player])).toString(); } catch { /* keep */ }
+      try { next.scrolls = (await readInt(house, "scrollsOf", [player])).toString(); } catch { /* keep */ }
+      try {
+        next.claimable = formatUnits(await readInt(house, "claimableOf", [player]));
+      } catch { /* keep */ }
+      try {
+        const stake = stackInts(await runGetter(house, "stakeOf", [player]));
+        if (stake.length >= 1) next.weighted = formatUnits(stake[0]);
+      } catch { /* keep */ }
+    }
+    if (Object.keys(next).length) set(next);
+  },
+
+  startSession: async (table, stake) => {
+    const account = get().account;
+    const house = houseAddress();
+    if (!account || !house || !isSessionTable(table)) {
+      set({ notice: { tone: "err", text: "This table cannot start on TON yet. Check the wallet and the house first." } });
+      return false;
+    }
+    if (get().session) {
+      set({ notice: { tone: "err", text: "You already have a live hand on TON. Finish that hand first — one live hand per wallet." } });
+      return false;
+    }
+    const stakeUnits = parseUnits(String(stake));
+    if (stakeUnits == null || stakeUnits <= 0n) {
+      set({ notice: { tone: "err", text: "Enter a RISER stake greater than zero." } });
+      return false;
+    }
+    const escrow = table === "two-seat" ? stakeUnits * 2n : stakeUnits;
+    if (get().vaultRaw == null || BigInt(get().vaultRaw as string) < escrow) {
+      set({ notice: { tone: "err", text: `Your vault needs ${formatUnits(escrow)} RISER for this hand. Deposit first, then play.` } });
+      return false;
+    }
+    if (!get().chainCommitment || get().chainActive === false || (get().revealsLeft ?? 0) <= (get().pendingCount ?? 0)) {
+      set({ notice: { tone: "err", text: "House is preparing the next fairness chain. Live hands open again as soon as it is committed." } });
+      return false;
+    }
+    // The bank must cover this hand's maximum payout on top of what is
+    // already set aside, or the house will refuse the hand.
+    const reserveMultiple =
+      table === "mines" ? 2231n : table === "holdem" ? 105n : table === "heads-up" ? 2n : 5n;
+    const bankUnits = get().bank != null ? parseUnits(get().bank as string) : null;
+    const reservedUnits = get().reserved != null ? parseUnits(get().reserved as string) : null;
+    if (bankUnits != null && reservedUnits != null && bankUnits + escrow < reservedUnits + stakeUnits * reserveMultiple) {
+      set({
+        notice: {
+          tone: "err",
+          text: `The house bank cannot cover the maximum payout for a ${formatUnits(stakeUnits)} RISER hand at this table yet. Try a smaller stake.`,
+        },
+      });
+      return false;
+    }
+    const seed = randomPlayerSeed();
+    let commitmentBefore = get().chainCommitment;
+    try { commitmentBefore = (await readChainCommitment(house)) ?? commitmentBefore; } catch { /* last good */ }
+    const proof: StepProof = {
+      sessionId: null,
+      step: table === "mines" ? 0 : 1,
+      action: ACTION.Deal,
+      arg: 0,
+      game: GAME_IDS[table],
+      seed: uint256Hex(seed),
+      commitmentBefore,
+    };
+    storeValue(STEP_KEY, proof);
+    set({ stepProof: proof });
+    const sent = await houseMessage(
+      get, set,
+      `Start this hand on TON. ${formatUnits(escrow)} RISER leaves your vault${table === "holdem" ? " as the ante" : ""}. 0.005 GRAM network fee, unused part returned. Every next move is its own wallet confirmation.`,
+      SESSION_ATTACH,
+      beginCell().storeUint(OPCODES.StartSession, 32).storeUint(GAME_IDS[table], 8).storeCoins(stakeUnits).storeUint(seed, 256).endCell(),
+      { sleepMs: 1500 },
+    );
+    if (sent) await get().refreshV4();
+    return sent;
+  },
+
+  sessionAction: async (action, arg = 0) => {
+    const account = get().account;
+    const house = houseAddress();
+    const session = get().session;
+    if (!account || !house || !session) {
+      set({ notice: { tone: "err", text: "No live hand was read from the house. Refresh in a few seconds." } });
+      return false;
+    }
+    if (session.phase !== 1) {
+      set({ notice: { tone: "err", text: "The house is still revealing this step. Wait for your cards, then move." } });
+      return false;
+    }
+    const activeB = (session.flags & 4) !== 0;
+    const isSplit = (session.flags & 2) !== 0;
+    const immediate =
+      action === ACTION.Cashout ||
+      action === ACTION.Fold ||
+      (action === ACTION.Stand && !activeB && (session.game === 11 || (session.game === 8 && isSplit)));
+    // Extra escrow the contract will take from the vault for this move.
+    const stakeRaw = BigInt(session.stakeRaw);
+    const extra =
+      action === ACTION.Double || action === ACTION.Split ? stakeRaw
+      : action === ACTION.Call && session.game === 9 ? stakeRaw * 2n
+      : 0n;
+    if (extra > 0n && (get().vaultRaw == null || BigInt(get().vaultRaw as string) < extra)) {
+      set({ notice: { tone: "err", text: `This move needs another ${formatUnits(extra)} RISER in your vault. Deposit first, or choose a move that needs no extra stake.` } });
+      return false;
+    }
+    if (!immediate && (!get().chainCommitment || get().chainActive === false || (get().revealsLeft ?? 0) <= (get().pendingCount ?? 0))) {
+      set({ notice: { tone: "err", text: "House is preparing the next fairness chain, so this move cannot be revealed yet. Your hand stays as it is." } });
+      return false;
+    }
+    const seed = randomPlayerSeed();
+    let commitmentBefore = get().chainCommitment;
+    try { commitmentBefore = (await readChainCommitment(house)) ?? commitmentBefore; } catch { /* last good */ }
+    const proof: StepProof = {
+      sessionId: session.id,
+      step: immediate ? session.step : session.step + 1,
+      action,
+      arg,
+      game: session.game,
+      seed: uint256Hex(seed),
+      commitmentBefore,
+    };
+    storeValue(STEP_KEY, proof);
+    set({ stepProof: proof });
+    const sent = await houseMessage(
+      get, set,
+      `Confirm this move in your wallet. 0.005 GRAM network fee, unused part returned.${extra > 0n ? ` Another ${formatUnits(extra)} RISER leaves your vault for this move.` : ""}`,
+      SESSION_ATTACH,
+      beginCell().storeUint(OPCODES.SessionAction, 32).storeUint(action, 8).storeUint(arg, 16).storeUint(seed, 256).endCell(),
+      { sleepMs: 1200 },
+    );
+    if (sent) await get().refreshV4();
+    return sent;
+  },
+
+  closeAbandoned: async (player) => {
+    const who = parseAddress(player ?? get().account);
+    if (!who) {
+      set({ notice: { tone: "err", text: "Connect a TON wallet first." } });
+      return false;
+    }
+    const sent = await houseMessage(
+      get, set,
+      "Close this hand as abandoned. The hour to move has passed: mines pays its cash-out value, other hands forfeit the wager.",
+      "0.05",
+      beginCell().storeUint(OPCODES.CloseAbandoned, 32).storeAddress(who).endCell(),
+      { sleepMs: 2000 },
+    );
+    if (sent) await get().refreshV4();
+    return sent;
+  },
+
+  lockRiser: async (amount, days, kind) => {
+    const units = parseUnits(amount);
+    if (units == null || units <= 0n) {
+      set({ notice: { tone: "err", text: "Enter a RISER amount greater than zero." } });
+      return false;
+    }
+    if (kind === "pilgrimage" && units < 1_000_000_000_000_000n) {
+      set({ notice: { tone: "err", text: "A pilgrimage locks at least 1,000,000 RISER from your vault." } });
+      return false;
+    }
+    if (get().vaultRaw == null || BigInt(get().vaultRaw as string) < units) {
+      set({ notice: { tone: "err", text: `Your vault needs ${formatUnits(units)} RISER for this lock. Deposit first.` } });
+      return false;
+    }
+    const sent = await houseMessage(
+      get, set,
+      kind === "pilgrimage"
+        ? `Begin the pilgrimage on TON. ${amount} RISER leaves your vault and stays locked for ${days} days; faith is credited to your wallet straight away. There is no early unlock.`
+        : `Lock ${amount} RISER from your vault for ${days} days on TON. It cannot come back early; rewards can be claimed while it is locked.`,
+      "0.05",
+      beginCell().storeUint(kind === "pilgrimage" ? OPCODES.Pilgrimage : OPCODES.Lock, 32).storeCoins(units).storeUint(days, 16).endCell(),
+      { sleepMs: 2500 },
+    );
+    if (sent) await get().refreshV4();
+    return sent;
+  },
+
+  unlockRiser: async (lockId) => {
+    if (!/^\d+$/.test(lockId)) return false;
+    const sent = await houseMessage(
+      get, set,
+      "Return this lock's principal to your vault. The term has ended, so the house releases it in full.",
+      "0.05",
+      beginCell().storeUint(OPCODES.Unlock, 32).storeUint(BigInt(lockId), 64).endCell(),
+      { sleepMs: 2500 },
+    );
+    if (sent) await get().refreshV4();
+    return sent;
+  },
+
+  claimStaker: async () => {
+    const sent = await houseMessage(
+      get, set,
+      "Claim your staker rewards into your vault. Your locks stay locked and keep earning.",
+      "0.05",
+      beginCell().storeUint(OPCODES.ClaimStakerRewards, 32).endCell(),
+      { sleepMs: 2500 },
+    );
+    if (sent) await get().refreshV4();
+    return sent;
+  },
+
+  distributeStaker: async () => {
+    const sent = await houseMessage(
+      get, set,
+      "Share out the staker rewards that built up while no locks were active, across the locks active now.",
+      "0.05",
+      beginCell().storeUint(OPCODES.DistributeStakerPot, 32).endCell(),
+      { sleepMs: 2500 },
+    );
+    if (sent) await get().refreshV4();
+    return sent;
+  },
+
+  tithe: async (paidScrolls) => {
+    if (!Number.isInteger(paidScrolls) || paidScrolls < 5) {
+      set({ notice: { tone: "err", text: "A tithe prepays at least 5 scrolls (0.05 RISER)." } });
+      return false;
+    }
+    const cost = BigInt(paidScrolls) * 10_000_000n;
+    if (get().vaultRaw == null || BigInt(get().vaultRaw as string) < cost) {
+      set({ notice: { tone: "err", text: `Your vault needs ${formatUnits(cost)} RISER for this tithe. Deposit first.` } });
+      return false;
+    }
+    const sent = await houseMessage(
+      get, set,
+      `Tithe ${paidScrolls} scrolls for ${formatUnits(cost)} RISER from your vault. The RISER fills the lottery pot now, and the bonus scrolls wait in your wallet until you enter them. Tithe scrolls are not refundable.`,
+      "0.05",
+      beginCell().storeUint(OPCODES.Tithe, 32).storeUint(BigInt(paidScrolls), 64).endCell(),
+      { sleepMs: 2500 },
+    );
+    if (sent) await get().refreshV4();
+    return sent;
+  },
+
+  lotteryEnter: async (scrolls, mode) => {
+    if (!Number.isInteger(scrolls) || scrolls <= 0) {
+      set({ notice: { tone: "err", text: "Enter a whole number of scrolls, at least 1." } });
+      return false;
+    }
+    if (get().lottery && get().lottery?.state !== 0) {
+      set({ notice: { tone: "err", text: "This round is closed and the draw is queued. Entries open again for the next round." } });
+      return false;
+    }
+    const cost = BigInt(scrolls) * 10_000_000n;
+    if ((mode === 0 || mode === 1) && (get().vaultRaw == null || BigInt(get().vaultRaw as string) < cost)) {
+      set({ notice: { tone: "err", text: `Your vault needs ${formatUnits(cost)} RISER for ${scrolls} scrolls. Deposit first.` } });
+      return false;
+    }
+    if (mode === 2 && BigInt(get().faith ?? "0") < BigInt(scrolls)) {
+      set({ notice: { tone: "err", text: "You do not hold that much faith. A pilgrimage credits faith when it starts." } });
+      return false;
+    }
+    if (mode === 3 && BigInt(get().scrolls ?? "0") < BigInt(scrolls)) {
+      set({ notice: { tone: "err", text: "You do not hold that many tithe scrolls. Tithe first, then enter them." } });
+      return false;
+    }
+    const how = [
+      `Pay ${formatUnits(cost)} RISER from your vault into the pot`,
+      `Burn ${formatUnits(cost)} RISER from your vault — it still counts, and the pot does not rise`,
+      `Spend ${scrolls} faith — the pot does not rise`,
+      `Enter ${scrolls} of your tithe scrolls — the pot was already filled when you tithed`,
+    ][mode];
+    const sent = await houseMessage(
+      get, set,
+      `${how}. Each scroll is one chance in this round's draw.`,
+      "0.05",
+      beginCell().storeUint(OPCODES.LotteryEnter, 32).storeUint(BigInt(scrolls), 64).storeUint(mode, 8).endCell(),
+      { sleepMs: 2500 },
+    );
+    if (sent) await get().refreshV4();
+    return sent;
+  },
+
+  closeLottery: async () => {
+    const sent = await houseMessage(
+      get, set,
+      "Close this lottery round and queue the draw. The house reveals its next secret, one scroll wins 90% of the pot, and 10% carries into the next round. 0.005 GRAM network fee, unused part returned.",
+      SESSION_ATTACH,
+      beginCell().storeUint(OPCODES.CloseLottery, 32).endCell(),
+      { sleepMs: 2500 },
+    );
+    if (sent) await get().refreshV4();
+    return sent;
   },
 
   playOnChain: async (table, mark, stake, picks) => {
@@ -1136,6 +1695,7 @@ async function houseMessage(
   label: string,
   tonAmount: string,
   cell: Cell,
+  opts: { sleepMs?: number } = {},
 ): Promise<boolean> {
   if (!get().account) {
     set({ notice: { tone: "err", text: "Connect a TON wallet first." } });
@@ -1154,7 +1714,7 @@ async function houseMessage(
         text: "Sent to TON. Balances refresh in a few seconds, once the house has taken it in.",
       },
     });
-    await sleep(4000);
+    await sleep(opts.sleepMs ?? 4000);
     await get().refresh();
     return true;
   } catch (error) {

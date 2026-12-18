@@ -3,7 +3,9 @@
 //   node src/index.mjs            (npm start)
 //   KEEPER_DRY_RUN=1 npm start    prints actions, sends nothing
 //
-// Health: GET /health -> { ok, revealsLeft, lastRevealAt, pendingSeen, ... }
+// Health: GET /health -> { ok, revealsLeft, lastRevealAt, pendingSeen,
+//   pendingByKind, headKind, headDeadline, secondsToHeadTimeout,
+//   nextChainQueued, ... }
 // No secrets are exposed on the health endpoint or in logs, ever.
 
 import { createServer } from 'node:http';
@@ -31,6 +33,7 @@ async function main() {
     chainFile: config.chainFile,
     chainLength: config.chainLength,
     rotateBelow: config.rotateBelow,
+    msgValueTon: config.msgValueTon,
     pollMs: config.pollMs,
     hashDefinition: HASH_DEFINITION,
   });

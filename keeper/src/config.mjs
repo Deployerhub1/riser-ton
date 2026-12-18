@@ -13,6 +13,15 @@
 
 import { parseChainKey } from './store.mjs';
 
+/**
+ * Minimum TON attached to every keeper message (CommitChain / Reveal).
+ * v4 Reveal settlement can need ~0.013 TON of gas (poker showdowns), so
+ * the contract docs require attach >= 0.02 TON; excess stays in the house
+ * float. Enforced here at config load AND again in ton.mjs sendToHouse
+ * (in case a config object is built by hand).
+ */
+export const MIN_MSG_VALUE_TON = 0.02;
+
 function intEnv(env, name, fallback, { min, max } = {}) {
   const raw = env[name];
   if (raw === undefined || raw === '') return fallback;
@@ -77,8 +86,11 @@ export function loadConfig(env = process.env) {
     );
   }
 
-  const chainLength = intEnv(env, 'KEEPER_CHAIN_LENGTH', 10000, { min: 10, max: 1_000_000 });
-  const rotateBelow = intEnv(env, 'KEEPER_ROTATE_BELOW', 100, { min: 1 });
+  // v4 defaults: one chain covers 50,000 reveals across single rounds,
+  // session steps and lottery draws; start rotation with 500 links left
+  // so the next chain is queued well before exhaustion.
+  const chainLength = intEnv(env, 'KEEPER_CHAIN_LENGTH', 50000, { min: 10, max: 1_000_000 });
+  const rotateBelow = intEnv(env, 'KEEPER_ROTATE_BELOW', 500, { min: 1 });
   if (rotateBelow >= chainLength) {
     throw new Error('KEEPER_ROTATE_BELOW must be smaller than KEEPER_CHAIN_LENGTH');
   }
@@ -95,7 +107,7 @@ export function loadConfig(env = process.env) {
     pollMs: intEnv(env, 'KEEPER_POLL_MS', 3000, { min: 500, max: 60000 }),
     chainLength,
     rotateBelow,
-    msgValueTon: floatEnv(env, 'KEEPER_MSG_VALUE_TON', 0.05, { min: 0.01 }),
+    msgValueTon: floatEnv(env, 'KEEPER_MSG_VALUE_TON', 0.05, { min: MIN_MSG_VALUE_TON }),
     lowBalanceTon: floatEnv(env, 'KEEPER_LOW_BALANCE_TON', 0.2, { min: 0 }),
     confirmTimeoutMs: intEnv(env, 'KEEPER_CONFIRM_TIMEOUT_MS', 90000, { min: 5000 }),
     confirmPollMs: intEnv(env, 'KEEPER_CONFIRM_POLL_MS', 1000, { min: 250, max: 10000 }),

@@ -5,7 +5,7 @@
 // If the house contract's hash ever changes, change `hashValue` below (and
 // nothing else in this service) so keeper and contract agree again.
 //
-// HASH DEFINITION (matches CovenantHouse.tolk v3 `chainHash` exactly):
+// HASH DEFINITION (matches CovenantHouse.tolk v4 `chainHash` exactly):
 //
 //     H(x) = hash(cell(x:uint256))
 //
@@ -65,7 +65,7 @@ export function hashValue(value32) {
 /**
  * Generate a fresh hash chain.
  *
- * @param {number} length number of reveals (links), e.g. 10000
+ * @param {number} length number of reveals (links), e.g. 50000
  * @param {Buffer} [terminal] secret terminal value x_N; random if omitted.
  *   Only pass this in tests — production must use crypto randomness.
  * @returns {{ commitment: Buffer, reveals: Buffer[], total: number }}
@@ -125,18 +125,39 @@ export function verifyChain(chain) {
  * @param {Buffer} currentCommitment on-chain commitment (32 bytes)
  * @returns {number} next reveal index, or -1 if not part of this chain
  */
+/**
+ * Commitment index map for a chain: hex(commitment) -> next reveal index.
+ *   hex(x_0) -> 0, hex(reveals[i] = x_{i+1}) -> i + 1.
+ * Built once per chain object and cached in a WeakMap, so position
+ * finding is O(1) per poll even at the v4 default length of 50,000
+ * (a linear scan per poll per stored chain would not be). The persisted
+ * representation is unchanged — the map is derived, never stored.
+ * Chain objects are treated as immutable once built/loaded (the keeper
+ * prunes by dropping the whole entry, never by mutating reveals).
+ *
+ * @param {{commitment: Buffer, reveals: Buffer[]}} chain
+ * @returns {Map<string, number>}
+ */
+const commitmentIndexCache = new WeakMap();
+
+export function buildCommitmentIndex(chain) {
+  let index = commitmentIndexCache.get(chain);
+  if (index) return index;
+  index = new Map();
+  index.set(chain.commitment.toString('hex'), 0);
+  for (let i = 0; i < chain.reveals.length; i++) {
+    index.set(chain.reveals[i].toString('hex'), i + 1);
+  }
+  commitmentIndexCache.set(chain, index);
+  return index;
+}
+
 export function findNextIndex(chain, currentCommitment) {
   if (!Buffer.isBuffer(currentCommitment) || currentCommitment.length !== 32) {
     return -1;
   }
-  if (currentCommitment.equals(chain.commitment)) return 0;
-  // Linear scan is fine: N=10000, done once per poll at most, and callers
-  // cache the index between polls. A Map would also work; scan keeps the
-  // in-memory representation identical to the persisted one.
-  for (let i = 0; i < chain.reveals.length; i++) {
-    if (currentCommitment.equals(chain.reveals[i])) return i + 1;
-  }
-  return -1;
+  const idx = buildCommitmentIndex(chain).get(currentCommitment.toString('hex'));
+  return idx === undefined ? -1 : idx;
 }
 
 /** Reveals remaining when the next reveal index is `nextIndex`. */

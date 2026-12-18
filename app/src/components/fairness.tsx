@@ -202,3 +202,68 @@ export function PendingRoundBanner() {
     </div>
   );
 }
+
+import { checkSessionBeta } from "@/lib/fairness";
+import type { SessionState, StepProof } from "@/lib/floor-store";
+
+/**
+ * Check the latest revealed step of a live hand: the reveal must hash
+ * back to the commitment captured before it, and the beta must be the
+ * hash of reveal + your seed + session, step, game, action and tile.
+ * The action/tile come from what this browser sent (the house stores
+ * the seed, beta and reveal; it does not restate the action).
+ */
+export function SessionVerifyPanel({
+  session,
+  proof,
+  account,
+}: {
+  session: SessionState | null;
+  proof: StepProof | null;
+  account: string | null;
+}) {
+  const betaHex = session?.lastBeta ?? null;
+  const revealHex = session?.lastReveal ?? null;
+  const seedHex = session?.playerSeed ?? proof?.seed ?? null;
+  if (!betaHex || !revealHex) return null;
+  const beta = parseUint256Hex(betaHex);
+  const reveal = parseUint256Hex(revealHex);
+  const seed = parseUint256Hex(seedHex);
+  const commitment = parseUint256Hex(proof?.commitmentBefore);
+  const revealOk = commitment != null && reveal != null ? checkReveal(commitment, reveal) : null;
+  let betaOk: boolean | null = null;
+  if (beta != null && reveal != null && seed != null && account && session && proof) {
+    try {
+      betaOk = checkSessionBeta(
+        beta, reveal, seed, Address.parse(account),
+        BigInt(session.id), BigInt(proof.step), BigInt(session.game),
+        BigInt(proof.action), BigInt(proof.arg),
+      );
+    } catch {
+      betaOk = null;
+    }
+  }
+  return (
+    <div className="grid gap-3 border-t border-line pt-3">
+      <p className="eyebrow">Check this step{proof ? ` · step ${proof.step}` : ""}</p>
+      <VerifyRow label="Commitment before the reveal" value={proof?.commitmentBefore ?? null} />
+      <VerifyRow label="House reveal" value={revealHex} />
+      <VerifyRow label="Your seed for this step" value={seedHex} />
+      <VerifyRow label="Step beta (reveal + your seed + hand details)" value={betaHex} />
+      <p className="text-xs leading-relaxed text-muted">
+        {revealOk == null
+          ? "The commitment from before this reveal was not captured on this device, so that half of the check cannot be shown here."
+          : revealOk
+            ? "✓ Hashing the reveal gives back the commitment that was on-chain before it. The house secret was locked in before you moved."
+            : "The commitment captured on this device is from an earlier step, so it does not match this reveal. The beta check below is the one for this step."}
+      </p>
+      <p className="text-xs leading-relaxed text-muted">
+        {betaOk == null
+          ? "The beta read from the house is shown above. This device did not send the step, so it cannot restate the move it belongs to."
+          : betaOk
+            ? "✓ The beta is exactly the hash of the reveal, your seed and this hand's step and move — and the cards or tile above are drawn from that beta."
+            : "✗ The beta does not match the reveal, seed and move shown. Do not trust this step — tell the house."}
+      </p>
+    </div>
+  );
+}

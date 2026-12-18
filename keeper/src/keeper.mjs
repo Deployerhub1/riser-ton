@@ -4,13 +4,19 @@
 //   1. Sync chain position from the on-chain commitment (restart-safe:
 //      position is found by matching the commitment inside a stored chain,
 //      never trusted from local counters when the getter exists).
-//   2. Scan for pending games (nonce + pendingOf; FIFO oldest first).
+//   2. Scan for pending entries (chainData + pendingOf; FIFO oldest
+//      first). v4 entries share one queue tagged by kind — 0 single
+//      round, 1 session step, 2 lottery draw — and are all settled by
+//      the same Reveal, one link each. Kind drives logs/health and the
+//      timeout consequence, never the reveal decision.
 //   3. Chain supply: generate+persist the next chain before it is needed,
 //      commit it when safe (see decide.mjs assumptions A1–A3).
-//   4. Reveal for the oldest pending game; advance the local index ONLY
-//      after the on-chain commitment becomes the reveal that was sent.
-//      A reveal that times out / hits an already-settled game does not
-//      consume the link — the same link is reused for the next game.
+//   4. Reveal for the oldest pending entry (attach >= 0.02 TON); advance
+//      the local index ONLY after the on-chain commitment becomes the
+//      reveal that was sent. A reveal that times out / hits an
+//      already-settled entry does not consume the link — the same link
+//      is reused for the next entry, whatever its kind. (On a 600s
+//      timeout: single/session pay max payout, lottery reopens.)
 //
 // Secrets: reveal values, mnemonic and chain key are never logged.
 
@@ -31,7 +37,10 @@ import {
   getChainCommitment,
   getRevealsLeft,
   getNonce,
-  getPending,
+  getPendingInfo,
+  pendingKindName,
+  pendingTimeoutConsequence,
+  PENDING_KIND,
   getKeeperAddress,
   getKeeperBalanceTon,
   sendToHouse,
@@ -45,6 +54,63 @@ const MAX_SCAN_PER_CYCLE = 200;
 const MAX_REVEALS_PER_CYCLE = 100;
 const MAX_REVEAL_ATTEMPTS = 3;
 const CONFIRM_POLL_MS = 1000;
+// Warn when the head entry is this close to its 600s timeout (or past it).
+const HEAD_TIMEOUT_WARN_SECONDS = 120;
+// Enumeration span cap: queryIds walked per scan while collecting the
+// pending set for pendingByKind (cache hits are cheap; RPC calls are
+// separately capped by MAX_SCAN_PER_CYCLE).
+const MAX_ENUM_SPAN = 100000;
+
+function emptyPendingByKind() {
+  return { single: 0, session: 0, lottery: 0, unknown: 0 };
+}
+
+function pendingKindBucket(kind) {
+  if (kind === PENDING_KIND.Single) return 'single';
+  if (kind === PENDING_KIND.Session) return 'session';
+  if (kind === PENDING_KIND.Lottery) return 'lottery';
+  return 'unknown';
+}
+
+/**
+ * Cacheable subset of a pendingOf result. An entry's kind/deadline/
+ * session fields never change, so this is safe to cache until the entry
+ * leaves the queue. Player address and playerSeed are deliberately not
+ * kept (not needed for logs/health, never logged).
+ */
+function pendingInfoSubset(info) {
+  return {
+    queryId: info.queryId,
+    kind: info.kind,
+    kindName: info.kindName,
+    game: info.game,
+    choice: info.choice,
+    deadline: info.deadline,
+    stake: info.stake,
+    maxPayout: info.maxPayout,
+    linkIndex: info.linkIndex,
+    sessionId: info.sessionId,
+    action: info.action,
+    arg: info.arg,
+  };
+}
+
+/** Kind-aware log fields for a pending entry (no player/seed, ever). */
+function pendingLogFields(info, nonce) {
+  const fields = { nonce: nonce.toString() };
+  if (!info) return fields;
+  fields.kind = info.kind;
+  fields.kindName = info.kindName;
+  fields.game = info.game;
+  fields.deadline = Number(info.deadline);
+  fields.secondsToTimeout = Number(info.deadline) - Math.floor(Date.now() / 1000);
+  if (info.kind === PENDING_KIND.Session) {
+    fields.sessionId = info.sessionId.toString();
+    fields.action = info.action;
+    fields.arg = info.arg;
+  }
+  return fields;
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -77,6 +143,15 @@ export class Keeper {
       lastRevealAt: null,
       pendingSeen: 0,
       pendingTotalSeen: 0,
+      pendingByKind: emptyPendingByKind(),
+      pendingByKindComplete: true,
+      headNonce: null,
+      headKind: null,
+      headKindName: null,
+      headDeadline: null,
+      secondsToHeadTimeout: null,
+      nextChainQueued: false,
+      unknownNextChain: false,
       network: config.network,
       dryRun: config.dryRun,
       unknownChain: false,
@@ -85,6 +160,13 @@ export class Keeper {
     this._dryRunAnnounced = new Set();
     this._warnedLocalMode = false;
     this._cycle = 0;
+    // queryId string -> pendingInfoSubset | null (null = issued but not
+    // pending, i.e. a settled gap; only cached for q <= nonce, since a
+    // not-yet-issued queryId must never be cached as absent).
+    this._pendingInfoCache = new Map();
+    this._warnedUnknownKind = new Set();
+    this._warnedEnumIncomplete = false;
+    this._warnedHeadTimeoutFor = null;
 
     const loaded = loadState(config.chainFile, config.chainKey);
     this.state = loaded ?? freshState();
@@ -255,21 +337,170 @@ export class Keeper {
       nextIndex,
       unknownChain,
       unknownNextChain,
+      // A next chain (ours or someone else's) is queued on-chain.
+      nextChainQueued: !!cd?.nextSet,
       revealsLeft,
       chainData: cd,
     };
   }
 
   // --- step 2: pending scan --------------------------------------------------
+  //
+  // Returns { pendingCount, oldest, fallback, source?, nonce?,
+  //           pendingByKind, pendingByKindComplete, headInfo }.
+  // pendingCount/oldest are authoritative (chainData, or the fallback
+  // scan); pendingByKind/headInfo come from pendingOf enumeration and
+  // may be partial (pendingByKindComplete=false) if the RPC budget or
+  // span cap is hit, or pendingOf is unavailable. Partial kind data
+  // never blocks revealing: Reveal only needs the head queryId.
+
+  _notePendingInfo(info) {
+    if (!info) return;
+    this._pendingInfoCache.set(info.queryId.toString(), info);
+    if (
+      pendingKindBucket(info.kind) === 'unknown' &&
+      !this._warnedUnknownKind.has(info.queryId.toString())
+    ) {
+      if (this._warnedUnknownKind.size > 1000) this._warnedUnknownKind.clear();
+      this._warnedUnknownKind.add(info.queryId.toString());
+      log.warn('unknown pending kind — revealing it FIFO anyway (kind does not change Reveal)', {
+        ...pendingLogFields(info, info.queryId),
+        consequence: pendingTimeoutConsequence(info.kind),
+      });
+    }
+  }
+
+  /**
+   * Enumerate pending entries from `head` upward until `pendingCount`
+   * entries are collected, classifying each by kind. Entry fields are
+   * immutable, so results are cached: a cached entry is trusted until
+   * its deadline passes (after which TimeoutSettle may have removed it,
+   * so it is re-verified), and a cached absence is only recorded for
+   * queryIds <= nonce (issued and settled — never pending again). A
+   * not-yet-issued queryId is never cached as absent.
+   */
+  async _enumeratePending(head, pendingCount) {
+    // Prune cache below the head: those entries have left the queue.
+    for (const key of this._pendingInfoCache.keys()) {
+      if (BigInt(key) < head) this._pendingInfoCache.delete(key);
+    }
+    // nonce() is fetched lazily, only when an absent entry is hit: it
+    // bounds the walk and makes absence-caching safe (see above). The
+    // common drain path (all entries found/cached) costs no extra RPC.
+    let nonce = null;
+    let nonceFetched = false;
+    const fetchNonce = async () => {
+      if (nonceFetched) return nonce;
+      nonceFetched = true;
+      try {
+        nonce = await getNonce(this.client, this.house);
+      } catch (err) {
+        // RPC failures (429/network) must abort the cycle; only a missing
+        // nonce() getter degrades (enumeration then cannot cache absences).
+        if (!/nonce\(\) getter unavailable/.test(err.message)) throw err;
+      }
+      return nonce;
+    };
+
+    const pendingByKind = emptyPendingByKind();
+    const nowSec = Math.floor(Date.now() / 1000);
+    let collected = 0;
+    let headInfo = null;
+    let rpcBudget = MAX_SCAN_PER_CYCLE;
+    let getterDown = false;
+    let q = head;
+    let span = 0;
+    while (collected < pendingCount && span < MAX_ENUM_SPAN) {
+      if (nonce !== null && q > nonce) break; // nothing issued beyond here
+      span += 1;
+      const key = q.toString();
+      let info = this._pendingInfoCache.get(key); // subset | null | undefined
+      if (info && Number(info.deadline) <= nowSec) {
+        info = undefined; // overdue: may have timeout-settled, re-verify
+      }
+      if (info === undefined) {
+        if (rpcBudget <= 0) break;
+        rpcBudget -= 1;
+        const fetched = await getPendingInfo(this.client, this.house, q);
+        if (fetched === null) {
+          getterDown = true;
+          break;
+        }
+        info = fetched.found ? pendingInfoSubset(fetched) : null;
+        if (info) {
+          this._notePendingInfo(info);
+        } else {
+          // Absent: only cache (and keep walking) if q was actually
+          // issued. Beyond the nonce nothing exists yet — stop, and
+          // never cache a not-yet-issued queryId as absent.
+          const issued = await fetchNonce();
+          if (issued !== null && q > issued) break;
+          if (issued !== null) this._pendingInfoCache.set(key, null);
+        }
+      }
+      if (info) {
+        collected += 1;
+        pendingByKind[pendingKindBucket(info.kind)] += 1;
+        if (q === head) headInfo = info;
+      }
+      q += 1n;
+    }
+
+    const complete = collected >= pendingCount;
+    if (!complete && !this._warnedEnumIncomplete) {
+      this._warnedEnumIncomplete = true;
+      log.warn('pending enumeration incomplete — pendingByKind is partial (reveals unaffected)', {
+        headNonce: head.toString(),
+        pendingCount,
+        enumerated: collected,
+        getterDown,
+      });
+    }
+    if (complete) this._warnedEnumIncomplete = false;
+    return { pendingByKind, pendingByKindComplete: complete, headInfo };
+  }
 
   async _scanPending(sync) {
     if (sync?.chainData) {
       const cd = sync.chainData;
+      const oldest = cd.headNonce > 0n ? cd.headNonce : null;
+      if (cd.pendingCount === 0) {
+        this._pendingInfoCache.clear();
+        this._warnedEnumIncomplete = false;
+        return {
+          pendingCount: 0,
+          oldest: null,
+          fallback: false,
+          source: 'chainData',
+          pendingByKind: emptyPendingByKind(),
+          pendingByKindComplete: true,
+          headInfo: null,
+        };
+      }
+      if (oldest === null) {
+        // pendingCount > 0 but no head: inconsistent chainData; report
+        // the count, kind data unknown, and let decideReveal hold off
+        // (oldest is null, so there is nothing safe to reveal).
+        log.warn('chainData reports pending entries but no headNonce', {
+          pendingCount: cd.pendingCount,
+        });
+        return {
+          pendingCount: cd.pendingCount,
+          oldest: null,
+          fallback: false,
+          source: 'chainData',
+          pendingByKind: emptyPendingByKind(),
+          pendingByKindComplete: false,
+          headInfo: null,
+        };
+      }
+      const enumerated = await this._enumeratePending(oldest, cd.pendingCount);
       return {
         pendingCount: cd.pendingCount,
-        oldest: cd.headNonce > 0n ? cd.headNonce : null,
+        oldest,
         fallback: false,
         source: 'chainData',
+        ...enumerated,
       };
     }
     const nonce = await getNonce(this.client, this.house);
@@ -277,16 +508,19 @@ export class Keeper {
     let pendingGetterDown = false;
     let changed = false;
 
-    // Recheck known pending (settled/reclaimed games drop out).
+    // Recheck known pending (settled/timed-out entries drop out).
     for (const q of [...known]) {
-      const pending = await getPending(this.client, this.house, q);
-      if (pending === null) {
+      const info = await getPendingInfo(this.client, this.house, q);
+      if (info === null) {
         pendingGetterDown = true;
         break;
       }
-      if (!pending) {
+      if (!info.found) {
         known.delete(q);
+        this._pendingInfoCache.delete(q);
         changed = true;
+      } else {
+        this._notePendingInfo(pendingInfoSubset(info));
       }
     }
 
@@ -296,13 +530,14 @@ export class Keeper {
       let budget = MAX_SCAN_PER_CYCLE;
       while (scanned < nonce && budget-- > 0) {
         const q = scanned + 1n;
-        const pending = await getPending(this.client, this.house, q);
-        if (pending === null) {
+        const info = await getPendingInfo(this.client, this.house, q);
+        if (info === null) {
           pendingGetterDown = true;
           break;
         }
-        if (pending) {
+        if (info.found) {
           known.add(q.toString());
+          this._notePendingInfo(pendingInfoSubset(info));
           this.state.pendingTotalSeen += 1;
           changed = true;
         }
@@ -327,13 +562,38 @@ export class Keeper {
       // Fallback FIFO estimate from nonce vs settled tracking.
       const next = BigInt(this.state.nextUnsettledNonce);
       const count = nonce >= next ? Number(nonce - next + 1n) : 0;
-      return { nonce, pendingCount: count, oldest: count > 0 ? next : null, fallback: true };
+      return {
+        nonce,
+        pendingCount: count,
+        oldest: count > 0 ? next : null,
+        fallback: true,
+        pendingByKind: emptyPendingByKind(),
+        pendingByKindComplete: false,
+        headInfo: count > 0 ? this._pendingInfoCache.get(next.toString()) ?? null : null,
+      };
     }
 
     const oldest = this.state.knownPending.length
       ? BigInt(this.state.knownPending[0])
       : null;
-    return { nonce, pendingCount: this.state.knownPending.length, oldest, fallback: false };
+    const pendingByKind = emptyPendingByKind();
+    let classified = 0;
+    for (const q of this.state.knownPending) {
+      const info = this._pendingInfoCache.get(q);
+      if (info) {
+        pendingByKind[pendingKindBucket(info.kind)] += 1;
+        classified += 1;
+      }
+    }
+    return {
+      nonce,
+      pendingCount: this.state.knownPending.length,
+      oldest,
+      fallback: false,
+      pendingByKind,
+      pendingByKindComplete: classified === this.state.knownPending.length,
+      headInfo: oldest ? this._pendingInfoCache.get(oldest.toString()) ?? null : null,
+    };
   }
 
   // --- step 3: chain supply --------------------------------------------------
@@ -448,20 +708,23 @@ export class Keeper {
   // --- step 4: reveal ----------------------------------------------------------
 
   /**
-   * Reveal for the oldest pending game. Returns 'confirmed' | 'gone' |
-   * 'timeout' | 'dry-run'. Advances local index only on confirmation.
+   * Reveal for the oldest pending entry (any kind: single round, session
+   * step or lottery draw — same FIFO Reveal, one link). Returns
+   * 'confirmed' | 'gone' | 'timeout' | 'dry-run'. Advances local index
+   * only on confirmation.
    */
   async _revealOldest(sync, pending) {
     const entry = sync.active;
     const revealBuf = entry.chain.reveals[sync.nextIndex];
     const nonce = pending.oldest;
+    const headFields = pendingLogFields(pending.headInfo, nonce);
 
     if (this.config.dryRun) {
       const key = `reveal:${entry.meta.id}:${nonce}`;
       if (!this._dryRunAnnounced.has(key)) {
         this._dryRunAnnounced.add(key);
         log.info('DRY_RUN would send Reveal (value withheld)', {
-          nonce: nonce.toString(),
+          ...headFields,
           revealIndex: sync.nextIndex,
         });
       }
@@ -479,7 +742,7 @@ export class Keeper {
         buildRevealBody(nonce, revealBuf),
       );
       log.info('Reveal sent (value withheld)', {
-        nonce: nonce.toString(),
+        ...headFields,
         revealIndex: sync.nextIndex,
         attempt,
       });
@@ -492,6 +755,20 @@ export class Keeper {
           return this._revealConfirmed(entry, sync, pending);
         }
         if (c && prevCommitment && !c.equals(prevCommitment) && !c.equals(revealBuf)) {
+          // Exhaustion activation: revealing the last link with a queued
+          // next chain activates that chain in the same transaction, so
+          // the commitment jumps straight to the next chain's commitment
+          // instead of landing on our reveal. That is a confirmation.
+          const activated = this.entries.find(
+            (e) => e !== entry && e.chain && e.chain.commitment.equals(c),
+          );
+          if (activated && sync.revealsLeft === 1) {
+            log.info('Reveal confirmed; chain exhausted and queued next chain activated', {
+              ...headFields,
+              nextChainId: activated.meta.id,
+            });
+            return this._revealConfirmed(entry, sync, pending);
+          }
           log.warn('commitment changed to unexpected value during reveal — resyncing', {
             commitment: shortHex(c.toString('hex')),
           });
@@ -505,27 +782,35 @@ export class Keeper {
         }
       }
 
-      // Timed out: did the game disappear without consuming our link?
-      // (TimeoutSettle after 600s pays max and keeps the link.)
+      // Timed out: did the entry disappear without consuming our link?
+      // (TimeoutSettle after 600s: single/session pay max payout, lottery
+      // reopens — in every case the link is kept for the next entry.)
       let stillPending;
       const cd = await getChainData(this.client, this.house);
       if (cd) {
         stillPending = cd.headNonce === nonce;
       } else {
-        stillPending = await getPending(this.client, this.house, nonce);
+        const info = await getPendingInfo(this.client, this.house, nonce);
+        stillPending = info === null ? null : info.found;
       }
       if (stillPending === false) {
-        log.info('pending game settled/reclaimed without consuming link; link kept for next game', {
-          nonce: nonce.toString(),
+        log.info('pending entry settled/timed out without consuming link; link kept for next entry', {
+          ...headFields,
           revealIndex: sync.nextIndex,
+          consequence: pending.headInfo
+            ? pendingTimeoutConsequence(pending.headInfo.kind)
+            : undefined,
         });
         this._dropPending(pending, nonce);
         return 'gone';
       }
       log.warn('Reveal not confirmed within timeout; resending same link', {
-        nonce: nonce.toString(),
+        ...headFields,
         revealIndex: sync.nextIndex,
         attempt,
+        consequence: pending.headInfo
+          ? pendingTimeoutConsequence(pending.headInfo.kind)
+          : undefined,
       });
     }
     return 'timeout';
@@ -538,16 +823,19 @@ export class Keeper {
     sync.commitment = entry.chain.reveals[sync.nextIndex - 1];
     entry.meta.nextIndex = sync.nextIndex;
     this.state.lastRevealAt = new Date().toISOString();
+    const headFields = pendingLogFields(pending.headInfo, settledNonce);
     this._dropPending(pending, settledNonce, { persist: false });
     this._persist();
-    log.info('Reveal confirmed; game settled', {
-      nonce: settledNonce.toString(),
+    log.info('Reveal confirmed; entry settled', {
+      ...headFields,
       revealsLeft: sync.revealsLeft,
     });
     return 'confirmed';
   }
 
   _dropPending(pending, nonce, { persist = true } = {}) {
+    this._pendingInfoCache.delete(nonce.toString());
+    if (pending.headInfo?.queryId === nonce) pending.headInfo = null;
     if (pending.source === 'chainData') {
       // Exact head/count refreshed from chainData after each reveal.
       pending.pendingCount = Math.max(0, pending.pendingCount - 1);
@@ -607,11 +895,18 @@ export class Keeper {
         hasActiveChain: !!sync.active,
         revealsLeft: sync.revealsLeft,
       });
-      if (!decision.reveal) {
+      if (!decision.reveal || pending.oldest === null) {
         if (pending.pendingCount > 0) {
-          log.warn('pending games waiting but cannot reveal', {
-            reason: decision.reason,
+          log.warn('pending entries waiting but cannot reveal', {
+            reason: pending.oldest === null ? 'no-head-nonce' : decision.reason,
             pending: pending.pendingCount,
+            pendingByKind: pending.pendingByKind,
+            ...(pending.oldest !== null
+              ? pendingLogFields(pending.headInfo, pending.oldest)
+              : {}),
+            consequence: pending.headInfo
+              ? pendingTimeoutConsequence(pending.headInfo.kind)
+              : undefined,
             revealsLeft: sync.revealsLeft,
           });
         }
@@ -627,6 +922,30 @@ export class Keeper {
         continue;
       }
       break; // timeout or dry-run: wait for next cycle
+    }
+
+    // Head-entry timeout warning: entries still pending after the reveal
+    // loop (dry-run, reveal timeout, cannot reveal) that are near/past
+    // their 600s deadline. Warn once per head per threshold crossing.
+    if (pending.pendingCount > 0 && pending.headInfo && pending.oldest !== null) {
+      const secondsToTimeout =
+        Number(pending.headInfo.deadline) - Math.floor(Date.now() / 1000);
+      if (secondsToTimeout <= HEAD_TIMEOUT_WARN_SECONDS) {
+        const warnKey = `${pending.oldest}:${secondsToTimeout <= 0 ? 'past' : 'near'}`;
+        if (this._warnedHeadTimeoutFor !== warnKey) {
+          this._warnedHeadTimeoutFor = warnKey;
+          log.warn('head pending entry near/past its 600s timeout', {
+            ...pendingLogFields(pending.headInfo, pending.oldest),
+            pending: pending.pendingCount,
+            pendingByKind: pending.pendingByKind,
+            consequence: pendingTimeoutConsequence(pending.headInfo.kind),
+          });
+        }
+      } else {
+        this._warnedHeadTimeoutFor = null;
+      }
+    } else {
+      this._warnedHeadTimeoutFor = null;
     }
 
     // Periodic keeper-address + balance checks.
@@ -646,12 +965,34 @@ export class Keeper {
       }
     }
 
+    const headInfo = pending.headInfo ?? null;
+    const headDeadline = headInfo ? Number(headInfo.deadline) : null;
     this.health = {
       ok: !(sync.unknownChain && (sync.revealsLeft === null || sync.revealsLeft > 0)),
       revealsLeft: sync.revealsLeft,
       lastRevealAt: this.state.lastRevealAt,
       pendingSeen: pending.pendingCount,
       pendingTotalSeen: this.state.pendingTotalSeen,
+      // Kind breakdown of the pending queue (single/session/lottery/
+      // unknown). Partial only if enumeration hit its budget or
+      // pendingOf is unavailable — see pendingByKindComplete.
+      pendingByKind: pending.pendingByKind ?? emptyPendingByKind(),
+      pendingByKindComplete:
+        pending.pendingByKindComplete ?? pending.pendingCount === 0,
+      headNonce: pending.oldest !== null ? pending.oldest.toString() : null,
+      headKind: headInfo ? headInfo.kind : null,
+      headKindName: headInfo ? pendingKindName(headInfo.kind) : null,
+      headDeadline,
+      secondsToHeadTimeout:
+        headDeadline === null
+          ? null
+          : headDeadline - Math.floor(Date.now() / 1000),
+      // Next chain queued on-chain (chainData), or — without chainData —
+      // our prepared chain's commit has been sent.
+      nextChainQueued: sync.chainData
+        ? sync.nextChainQueued
+        : !!prepared?.meta.commitSentAt,
+      unknownNextChain: sync.unknownNextChain,
       network: this.config.network,
       dryRun: this.config.dryRun,
       unknownChain: sync.unknownChain,
