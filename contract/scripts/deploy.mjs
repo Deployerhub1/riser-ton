@@ -6,14 +6,14 @@
 // Usage:
 //   OWNER_ADDRESS=UQ... NETWORK=testnet node scripts/deploy.mjs
 //   OWNER_ADDRESS=UQ... NETWORK=mainnet node scripts/deploy.mjs
-// Optional: FORTUNA_ADDRESS=... overrides the pinned Fortuna address
-// (only for a private Fortuna deployment; default is the live one).
+// Optional: KEEPER_ADDRESS=... sets the initial keeper (default: the
+// owner; the keeper can also be changed later with SetKeeper 0x5249530C).
+// v3 randomness is a keeper hash chain — there is no Fortuna address.
 import { readFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Address, Cell, beginCell, contractAddress, storeStateInit } from '@ton/core';
 import { houseInitData } from '../wrappers/init.mjs';
-import { FORTUNA_MAINNET, FORTUNA_TESTNET } from '../wrappers/opcodes.ts';
 
 if (process.argv.includes('--send')) {
   console.error('Refusing: this script is print-only by design. Deploy from your own wallet (see steps below / README). No keys are handled here.');
@@ -40,18 +40,18 @@ if (network !== 'mainnet' && network !== 'testnet') {
 }
 const testnet = network === 'testnet';
 const owner = Address.parse(ownerRaw);
-const fortuna = Address.parse(
-  process.env.FORTUNA_ADDRESS || (testnet ? FORTUNA_TESTNET : FORTUNA_MAINNET),
-);
+const keeper = process.env.KEEPER_ADDRESS
+  ? Address.parse(process.env.KEEPER_ADDRESS)
+  : owner;
 
 const code = Cell.fromBase64(codeBoc64);
-const data = houseInitData({ owner, fortuna });
+const data = houseInitData({ owner, keeper });
 const address = contractAddress(0, { code, data });
 const stateInit = beginCell().store(storeStateInit({ code, data })).endCell();
 
 console.log(`Network:        ${network}`);
 console.log(`Owner:          ${owner.toString({ testOnly: testnet })}`);
-console.log(`Fortuna pinned: ${fortuna.toString({ testOnly: testnet })}`);
+console.log(`Keeper:         ${keeper.toString({ testOnly: testnet })}${keeper.equals(owner) ? ' (= owner)' : ''}`);
 console.log(`Code hash:      ${codeHashHex} (tolk ${tolkVersion})`);
 console.log(`House address:  ${address.toString({ bounceable: false, testOnly: testnet })}`);
 console.log(`  bounceable:   ${address.toString({ bounceable: true, testOnly: testnet })}`);
@@ -63,11 +63,17 @@ Deploy steps (owner wallet required — this script sends nothing):
      the StateInit attached (Blueprint: provider.deploy(stateInit, value);
      Tonkeeper: use a dapp/Blueprint flow that accepts a StateInit).
      Empty body is fine; the house accepts plain top-ups.
-  2. Verify getters: owner() == your wallet, fortuna() == pinned address.
+  2. Verify getters: owner() == your wallet, keeper() == keeper wallet.
   3. SetToken (0x52495301) with the RISER jetton master address.
      Correctable until step 4, then locked forever (v2 guardrails).
   4. Read get_wallet_address(house) from the jetton master off-chain, then
      SetHouseJettonWallet (0x52495302) with that wallet address. Once only.
   5. SetDeadWallet (0x52495303), fund the bank with a jetton transfer to the
      house carrying forward-payload tag 0x52495346 ("RISF"), keep a TON
-     float in the house for jetton-transfer messages, then open play.`);
+     float in the house for jetton-transfer messages.
+  6. Keeper commits the first hash chain: CommitChain (0x52495309)
+     {commitment:uint256, reveals:uint32} from the owner or keeper wallet
+     (see wrappers/chain.mjs buildChain). Play stays rejected (error 120)
+     until a chain is active; pre-commit the next chain before the active
+     one runs out. Then open play (Play attaches 0.005 TON, excess refunded
+     at settlement).`);

@@ -1,48 +1,56 @@
 # Riser on TON — Covenant Floor
 
-Exact copy of Deployerhub1/Riser (Covenant Floor, RISE) rebuilt on TON.
-Randomness: Fortuna threshold-BLS VRF (live mainnet
-UQAao6PxnFWUAPfPRPbWwe6ZZxMPrBhEhp4ISmwP1rIp8OLc, testnet
-0QAHAhzkfTlT0xW4jL2tCkaOJRBPaWvASmdv8oVNsOHnkeYT). Game token: RISER Jetton
-(TEP-74, 9 decimals assumed), set on the house by the owner (v2: token
-correctable until the house jetton wallet is set, then locked).
+Copy of Deployerhub1/Riser (Covenant Floor, RISE) rebuilt on TON.
+Randomness: provably-fair hash chain (v3, Dec 18 2026 — Fortuna VRF was
+removed at the owner's direction: ~0.16-0.20 GRAM/round in oracle fees was
+loss-making; hash-chain randomness costs ~0, player attaches 0.005 GRAM
+network fee with the unused part refunded, net ~0.002-0.0035/round).
+Game token: RISER Jetton (TEP-74, 9 decimals), set on the house by the
+owner (token correctable until the house jetton wallet is set, then locked;
+launchpad RISER later for mainnet, test RISER on testnet).
 
-- `app/` — Vite React frontend, exact UI/styles/copy, TON Connect wallet.
-  Build: `cd app && npm install && npm run build`. Env: VITE_TON_NETWORK,
-  VITE_HOUSE_ADDRESS (empty until house deployed; rounds are labelled preview).
-- `contract/` — Tolk CovenantHouse v2 (code hash
-  `6F4290025753D18540D462814F403806E8D832C1BD7B1EE8EBD508521339F7DD`) +
-  sandbox tests (19/19) + print-only deploy
-  script. Compile: `cd contract && npm install && npm run compile && npm test`.
+How fairness works, plainly: the keeper commits a chain of 10,000 hashes
+on-chain before any round. Each round the player's wallet mixes in a fresh
+seed; the keeper reveals the next link; the contract checks the reveal
+hashes to the commitment and derives the outcome from reveal + player seed.
+The house cannot change or grind outcomes (the player seed does not exist
+when the chain is committed), and if the keeper does not reveal within
+10 minutes anyone can settle the round at max payout. Every round can be
+verified by anyone from the reveal, seed, and commitment shown in the app.
+
+- `app/` — Vite React frontend, TON Connect wallet, verify panel, chain
+  status. Build: `cd app && npm install && npm run build`. Env:
+  VITE_TON_NETWORK, VITE_HOUSE_ADDRESS, VITE_OWNER_ADDRESS.
+- `contract/` — Tolk CovenantHouse v3 (code hash
+  `1A7B749506D9F4B0B34F54815BA2D7B1F285B55F2EAEBDA4DD7F1E8C30B83C68`),
+  sandbox tests 32/32, print-only deploy script.
+  Compile: `cd contract && npm install && npm run compile && npm test`.
+- `keeper/` — Node keeper bot: generates/commits hash chains (encrypted at
+  rest), reveals per round, rotation, health endpoint. See keeper/README.md
+  (Railway deploy, volume required, bot wallet env-only, ~1 GRAM float).
 - `Riser-original/` — untouched clone of the RISE original for reference.
 
-Live on-chain when house+token+bank are set: dice, roulette, slots, plinko,
-keno, baccarat, hilo settle from the Fortuna beta at the original payouts;
-loss split 70 bank / 15 dead / 10 staker pot / 5 buyback; reclaim after 1h if
-VRF never answers. Blackjack, mines, hold'em, heads-up, two-seat settle
+Live on-chain when house+token+bank+chain are set: dice, roulette, slots,
+plinko, keno, baccarat, hilo settle from the hash-chain reveal at the
+original payouts; loss split 70 bank / 15 dead (batched burn) / 10 staker
+pot / 5 buyback. Blackjack, mines, hold'em, heads-up, two-seat settle
 on-device for now (labelled in UI) — phase 2 is stateful on-chain rounds.
+No on-chain lottery exists yet; when built it will use the same chain.
 
-Deploy order (owner wallet signs; no keys in code):
-1. Testnet house deploy (contract/scripts/deploy.mjs prints address/StateInit).
-2. SetToken (RISER Jetton master) -> read get_wallet_address(house) ->
+Deploy order (owner wallet signs; keeper is a low-balance bot wallet):
+1. Deploy house v3 (owner = keeper initially in init data).
+2. SetKeeper to the keeper bot wallet; start keeper; it commits chain #1.
+3. SetToken (RISER Jetton) -> read get_wallet_address(house) ->
    SetHouseJettonWallet -> SetDeadWallet -> fund bank.
-3. Set VITE_HOUSE_ADDRESS, deploy app (Vercel), fix tonconnect manifest URL
-   to the real domain.
-4. Audit before mainnet value. Fortuna has no slashing yet; operator liveness
-   is the trust assumption, mitigated by the 1h reclaim.
+4. Set VITE_HOUSE_ADDRESS to the v3 house, deploy app (Vercel).
+5. Audit before mainnet value. Keeper downtime past 10 min pays players
+   max payout — monitor keeper /health.
 
-Owner wallet (Ibrahim, Dec 17 2026): UQA6edzzStY7scTPMoDLhFM9DiZKkeIviXmUtaZbMwuykCIk
-(uninitialized, 0 TON on mainnet+testnet when checked — fund before deploy).
-RISER Jetton will be created later on a launchpad; set it on the house once
-it exists. Predicted house addresses with the mainnet owner above must be
-recomputed for v2 code before mainnet (old v1 predictions are stale).
-Testnet (owner 0QCV3K0pACeXF2KtrPRxVJ21ZHG2-zrCHWr51WpFdOZI7jK3): v2 house
-0QDEPXQOWVXQcpMKCN8IDArpMDYoCkpTpWsXXRgiT6n2yUVk — deploy this and point
-VITE_HOUSE_ADDRESS at it. The v1 testnet house
-0QAGsPhBOciTuMhnejMXPmOF1LMwZpt6JtjE4bkJE84lncUA is abandoned (owner wallet
-mistakenly set as token, v1 SetToken once-only; ~0.6 testnet TON stranded,
-recoverable only by temporarily pointing VITE_HOUSE_ADDRESS back at it and
-using OwnerWithdrawTon). Test RISER jetton (already created + minted):
-0QBGLdsY1W4L3qpLMDNUnt5RCXuzleFhMkey9nJPOK95_QSd.
-
-House v2 testnet: 0QDEPXQOWVXQcpMKCN8IDArpMDYoCkpTpWsXXRgiT6n2yUVk (v1 abandoned after wrong-token set).
+Testnet: owner 0QCV3K0pACeXF2KtrPRxVJ21ZHG2-zrCHWr51WpFdOZI7jK3;
+v3 house predicted 0QBaB49fcw_zwxRPfww9LqptT5HAH4yEYBicpFifOLHzPOwy
+(not yet deployed). Old houses abandoned: v1
+0QAGsPhBOciTuMhnejMXPmOF1LMwZpt6JtjE4bkJE84lncUA (token mistakenly set to
+owner wallet), v2 0QDEPXQOWVXQcpMKCN8IDArpMDYoCkpTpWsXXRgiT6n2yUVk
+(Fortuna design, bank funded with test RISER — owner-withdraw before
+abandoning). Mainnet owner UQA6edzzStY7scTPMoDLhFM9DiZKkeIviXmUtaZbMwuykCIk;
+recompute mainnet house for v3 code before mainnet.

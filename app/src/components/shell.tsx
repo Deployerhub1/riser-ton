@@ -156,7 +156,7 @@ export function Shell({ children }: { children: ReactNode }) {
         <footer className="site-foot">
           <div className="foot-inner">
             <span className="foot-brand">Covenant Floor</span>
-            <span>Twelve tables on TON. Randomness by Fortuna, the threshold-BLS VRF.</span>
+            <span>Twelve tables on TON. Fairness chain committed up front, your seed mixes in.</span>
             <span>
               Loss split <span className="gold">70 / 15 / 10 / 5</span> — bank, burn, stakers,
               buyback.

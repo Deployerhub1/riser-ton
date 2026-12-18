@@ -9,7 +9,8 @@ import {
   OWNER_ADDRESS,
   sameAddress,
 } from "@/lib/chain";
-import { houseDeployFor } from "@/lib/deploy-house";
+import { HOUSE_CODE_READY, houseDeployFor } from "@/lib/deploy-house";
+import { shortHex } from "@/lib/fairness";
 import {
   formatUnits,
   jettonWalletOf,
@@ -248,10 +249,18 @@ function DeployPanel() {
               </Pill>
             </div>
           ) : null}
+          {!HOUSE_CODE_READY ? (
+            <p className="text-xs text-muted">
+              The house code in this site is being updated to the fairness-chain build, so deploy
+              is shut for a moment. The address above is worked out from your owner wallet with
+              you as the first keeper; once the new code is in, this button opens and the house
+              can be deployed in one tap.
+            </p>
+          ) : null}
           <div>
             <Pill
               className="big-cta deploy-cta"
-              disabled={busy || wrongNetwork || lowBalance || houseState === "live" || !deploy}
+              disabled={!HOUSE_CODE_READY || busy || wrongNetwork || lowBalance || houseState === "live" || !deploy}
               onClick={() => void deployHouse()}
             >
               {busy ? "Waiting for wallet…" : `Deploy house (0.5 ${NETWORK} TON)`}
@@ -404,7 +413,14 @@ export function HousePage() {
   const buyback = useFloor((s) => s.buyback);
   const dead = useFloor((s) => s.dead);
   const token = useFloor((s) => s.token);
-  const fortuna = useFloor((s) => s.fortuna);
+  const keeper = useFloor((s) => s.keeper);
+  const chainCommitment = useFloor((s) => s.chainCommitment);
+  const revealsLeft = useFloor((s) => s.revealsLeft);
+  const nextChainSet = useFloor((s) => s.nextChainSet);
+  const nextReveals = useFloor((s) => s.nextReveals);
+  const pendingCount = useFloor((s) => s.pendingCount);
+  const deadPending = useFloor((s) => s.deadPending);
+  const setKeeper = useFloor((s) => s.setKeeper);
   const houseJettonWallet = useFloor((s) => s.houseJettonWallet);
   const setToken = useFloor((s) => s.setToken);
   const setDead = useFloor((s) => s.setDead);
@@ -418,6 +434,7 @@ export function HousePage() {
   const [tokenNote, setTokenNote] = useState("");
   const [checkingToken, setCheckingToken] = useState(false);
   const [deadInput, setDeadInput] = useState("");
+  const [keeperInput, setKeeperInput] = useState("");
   const [walletInput, setWalletInput] = useState("");
   const [walletNote, setWalletNote] = useState("");
   const [fund, setFund] = useState("");
@@ -543,7 +560,7 @@ export function HousePage() {
             </span>
             <span className="status-chip">Deploy carries 0.5 TON</span>
             <span className="status-chip">Keep 0.6 TON for deploy + gas</span>
-            <span className="status-chip gold">✦ Fortuna VRF pinned in</span>
+            <span className="status-chip gold">✦ Fairness chain house</span>
           </div>
           <p className="lede masthead-lede">
             The house contract is not answering on {NETWORK} yet, so there is no desk to open.
@@ -580,6 +597,8 @@ export function HousePage() {
           <Figure label="Staker pot" value={stakerPot ?? "Unread"} hint="RISER" />
           <Figure label="Buyback" value={buyback ?? "Unread"} hint="RISER" />
           <Figure label="Dead wallet" value={shortAddr(dead)} />
+          <Figure label="Dead cut waiting to burn" value={deadPending ?? "Unread"} hint="RISER" />
+          <Figure label="Rounds waiting for reveal" value={pendingCount == null ? "Unread" : String(pendingCount)} />
         </div>
         <p className="mt-4 text-xs text-muted">
           House{" "}
@@ -587,16 +606,55 @@ export function HousePage() {
             {HOUSE_ADDRESS}
           </a>
         </p>
-        {fortuna ? (
-          <p className="mt-2 text-xs text-muted">
-            Fortuna VRF{" "}
-            <a className="text-lime" href={explorerAddressUrl(fortuna)} target="_blank" rel="noreferrer">
-              {fortuna}
+        <p className="mt-2 text-xs text-muted">
+          Each live round carries a 0.005 GRAM network fee, unused part returned. The stake
+          itself comes out of the vault in RISER.
+        </p>
+      </Panel>
+
+      <Panel>
+        <h2 className="panel-title">Keeper and fairness chain</h2>
+        <p className="mt-2 text-xs leading-relaxed text-muted">
+          The keeper reveals the house secret for each round. Keeper now:{" "}
+          {keeper ? (
+            <a className="text-lime" href={explorerAddressUrl(keeper)} target="_blank" rel="noreferrer">
+              {keeper}
             </a>
-            . Each live round carries 0.35 TON from the player for the Fortuna fee, the answer
-            coming back, and a small reserve. The stake itself comes out of the vault in RISER.
-          </p>
-        ) : null}
+          ) : (
+            "unread"
+          )}
+          {keeper && sameAddress(keeper, account)
+            ? " — that is your owner wallet. Point it at a dedicated keeper wallet when the reveal service is running."
+            : "."}
+        </p>
+        <p className="mt-2 text-xs leading-relaxed text-muted">
+          {chainCommitment && revealsLeft != null && revealsLeft > 0 ? (
+            <>
+              Fairness chain committed. Commitment{" "}
+              <span className="mono" title={chainCommitment}>{shortHex(chainCommitment)}</span> ·{" "}
+              {revealsLeft.toLocaleString()} reveals left
+              {pendingCount != null ? `, ${pendingCount} reserved for rounds playing now` : ""}.
+              {nextChainSet
+                ? ` The next chain is already committed (${(nextReveals ?? 0).toLocaleString()} reveals) and takes over when this one empties.`
+                : " No next chain is committed yet — commit one before this chain empties or live rounds pause."}
+            </>
+          ) : (
+            "No fairness chain is committed right now, so live rounds are shut and players see “House is preparing the next fairness chain”. Commit a chain from the keeper service to open play."
+          )}
+        </p>
+        <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
+          <label className="grid flex-1 gap-1">
+            <span className="label">Keeper wallet</span>
+            <Field value={keeperInput} onChange={(e) => setKeeperInput(e.target.value)} placeholder="Paste the full TON address" aria-label="Keeper wallet address" />
+          </label>
+          <Pill disabled={!keeperInput} onClick={() => void setKeeper(keeperInput.trim())}>
+            Set keeper
+          </Pill>
+        </div>
+        <p className="mt-3 text-xs text-muted">
+          Only set a wallet you control — it holds the chain secrets and reveals one per round.
+          The house itself and the RISER token are refused here.
+        </p>
       </Panel>
 
       {NETWORK === "testnet" && !walletSet ? <TestJettonPanel /> : null}
@@ -737,7 +795,7 @@ export function HousePage() {
       <Panel>
         <h2 className="panel-title">Take TON out of the house</h2>
         <p className="mt-2 text-xs text-muted">
-          The house holds {houseTon ?? "unread"} TON for gas and Fortuna answers. You can take out
+          The house holds {houseTon ?? "unread"} TON for gas and reveals. You can take out
           up to {tonWithdrawable ?? "—"} TON — at least 0.1 TON always stays in the house so rounds
           can keep settling.
         </p>

@@ -4,18 +4,20 @@ import { readAccount, runGetter, stackAddresses, stackInts, type StackValue } fr
 import type { useTonConnectUI } from "@tonconnect/ui-react";
 import {
   encodeChoice,
-  FORTUNA_ADDRESS,
   friendlyAddress,
   GAME_IDS,
   HOUSE_ADDRESS,
   NETWORK,
   OPCODES,
   OWNER_ADDRESS,
+  PLAY_ATTACH,
+  REVEAL_TIMEOUT_SECONDS,
   sameAddress,
   parseAddress,
   picksMask,
   RISER_DECIMALS,
 } from "@/lib/chain";
+import { chainHashHex, randomPlayerSeed, uint256Hex } from "@/lib/fairness";
 import type { TableId } from "@/data/tables";
 import { applyChainPayout, showFromBeta, type Show } from "@/lib/play";
 
@@ -28,6 +30,44 @@ export type LastRound = {
   queryId: bigint;
   payout: bigint;
   beta: bigint;
+  /** The house secret revealed for this round (0 on a timeout payout). */
+  reveal: bigint | null;
+  /** The seed this browser sent with the round. */
+  playerSeed: bigint | null;
+  game: bigint;
+  choice: bigint;
+  stake: bigint;
+  multX100: bigint;
+  timedOut: boolean;
+};
+
+/** A round sent to the house and still waiting for its reveal. */
+export type PendingRound = {
+  queryId: string | null;
+  /** Unix seconds after which anyone may claim the maximum payout. */
+  deadline: number | null;
+  playerSeed: string;
+  commitmentBefore: string | null;
+  table: TableId;
+  stake: number;
+  /** Maximum payout for this round, RISER, once read from the house. */
+  maxPayout: string | null;
+  sentAt: number;
+};
+
+/** Everything needed to check one settled round in the browser. */
+export type RoundVerification = {
+  queryId: string;
+  commitmentBefore: string | null;
+  reveal: string | null;
+  playerSeed: string | null;
+  beta: string;
+  payout: string;
+  player: string | null;
+  game: number | null;
+  choice: number | null;
+  /** True when the house never revealed and the round paid the maximum. */
+  timedOut: boolean;
 };
 
 type FloorState = {
@@ -48,7 +88,19 @@ type FloorState = {
   dead: string | null;
   token: string | null;
   owner: string | null;
-  fortuna: string | null;
+  keeper: string | null;
+  /** Head of the fairness chain right now, hex. Null = no chain committed. */
+  chainCommitment: string | null;
+  /** Reveals left in the committed chain. Null = unread. */
+  revealsLeft: number | null;
+  chainActive: boolean | null;
+  nextChainSet: boolean | null;
+  nextReveals: number | null;
+  /** Rounds waiting for a reveal; each one reserves a chain link. */
+  pendingCount: number | null;
+  deadPending: string | null;
+  pendingRound: PendingRound | null;
+  lastVerification: RoundVerification | null;
   houseJettonWallet: string | null;
   houseRead: HouseRead;
   notice: Notice;
@@ -64,7 +116,8 @@ type FloorState = {
   fundBank: (amount: string) => Promise<void>;
   withdrawBank: (amount: string) => Promise<void>;
   withdrawHouseTon: (amount: string) => Promise<void>;
-  reclaim: (queryId: string) => Promise<void>;
+  setKeeper: (keeper: string) => Promise<void>;
+  timeoutSettle: (queryId: string) => Promise<void>;
   playOnChain: (
     table: TableId,
     mark: string,
@@ -202,11 +255,15 @@ export async function validateJettonMaster(candidate: string): Promise<JettonInf
 }
 
 /** Addresses that must never be set as token or house jetton wallet. */
-function forbiddenConfigAddress(candidate: Address, account: string | null): string | null {
+function forbiddenConfigAddress(
+  candidate: Address,
+  account: string | null,
+  keeper?: string | null,
+): string | null {
   if (sameAddress(candidate.toRawString(), account)) return "your own wallet";
   if (sameAddress(candidate.toRawString(), OWNER_ADDRESS)) return "the owner wallet";
   if (sameAddress(candidate.toRawString(), HOUSE_ADDRESS)) return "the house itself";
-  if (sameAddress(candidate.toRawString(), FORTUNA_ADDRESS)) return "the Fortuna VRF contract";
+  if (sameAddress(candidate.toRawString(), keeper)) return "the keeper wallet";
   return null;
 }
 
@@ -218,16 +275,103 @@ async function jettonBalance(wallet: string): Promise<bigint> {
 
 /**
  * The last settled round for a player. The house answers exactly:
- * (found, queryId, beta, game, choice, stake, payout, multX100) — see
- * CovenantHouse.tolk `lastOf`. Payout is in the smallest RISER units.
+ * (found, queryId, beta, reveal, playerSeed, game, choice, stake,
+ * payout, multX100, timedOut) — see CovenantHouse.tolk `lastOf`.
+ * Beta and reveal are 0 on a timeout payout. Payout is in the
+ * smallest RISER units.
  */
 export async function readLast(account: string): Promise<LastRound | null> {
   const house = houseAddress();
   const player = parseAddress(account);
   if (!house || !player) return null;
   const ints = stackInts(await runGetter(house, "lastOf", [player]));
-  if (ints.length < 8 || ints[0] === 0n) return null;
-  return { queryId: ints[1], beta: ints[2], payout: ints[6] };
+  if (ints.length < 11 || ints[0] === 0n) return null;
+  return {
+    queryId: ints[1],
+    beta: ints[2],
+    reveal: ints[3],
+    playerSeed: ints[4],
+    game: ints[5],
+    choice: ints[6],
+    stake: ints[7],
+    payout: ints[8],
+    multX100: ints[9],
+    timedOut: ints[10] !== 0n,
+  };
+}
+
+export type PendingRead = {
+  player: string | null;
+  stake: bigint;
+  game: bigint;
+  choice: bigint;
+  deadline: number | null;
+  playerSeed: bigint | null;
+  maxPayout: bigint;
+};
+
+/**
+ * One round still waiting for its reveal, by round number. The house
+ * answers exactly: (found, player, stake, game, choice, deadline,
+ * playerSeed, attached, maxPayout, linkIndex) — `pendingOf`.
+ */
+export async function readPending(queryId: bigint): Promise<PendingRead | null> {
+  const house = houseAddress();
+  if (!house) return null;
+  const stack = await runGetter(house, "pendingOf", [queryId]);
+  const ints = stackInts(stack);
+  if (ints.length < 9 || ints[0] === 0n) return null;
+  const player = stackAddresses(stack)[0];
+  return {
+    player: player ? friendlyAddress(player) : null,
+    stake: ints[1],
+    game: ints[2],
+    choice: ints[3],
+    deadline: Number(ints[4]),
+    playerSeed: ints[5],
+    maxPayout: ints[7],
+  };
+}
+
+/** The fairness chain head right now, hex, or null when none is committed. */
+async function readChainCommitment(house: Address): Promise<string | null> {
+  const ints = stackInts(await runGetter(house, "chainCommitment"));
+  const value = ints.length ? ints[ints.length - 1] : 0n;
+  return value === 0n ? null : uint256Hex(value);
+}
+
+async function readRevealsLeft(house: Address): Promise<number> {
+  const ints = stackInts(await runGetter(house, "revealsLeft"));
+  const value = ints.length ? ints[ints.length - 1] : 0n;
+  return value > 0n ? Number(value) : 0;
+}
+
+async function readKeeper(house: Address): Promise<string | null> {
+  const addresses = stackAddresses(await runGetter(house, "keeper"));
+  const keeper = [...addresses].reverse().find((a) => a != null) ?? null;
+  return keeper ? friendlyAddress(keeper) : null;
+}
+
+/* Pending round + last verification survive a reload on this device. */
+const PENDING_KEY = "riser.pendingRound";
+const VERIFY_KEY = "riser.lastVerification";
+
+function loadStored<T>(key: string): T | null {
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+function storeValue(key: string, value: unknown) {
+  try {
+    if (value == null) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* storage is a convenience, never a requirement */
+  }
 }
 
 /** Sequential cursor over a getter stack, for mixed int/address answers. */
@@ -273,6 +417,42 @@ function sleep(ms: number) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
+/**
+ * Fallback desk read: every value through its own getter, one at a
+ * time, so a houseData shape change can never blank the desk. Each
+ * call already retries and falls back between readers (reads.ts).
+ */
+async function readHouseByGetters(house: Address, next: Partial<FloorState>) {
+  const addressOf = async (method: string) => {
+    const addresses = stackAddresses(await runGetter(house, method));
+    const found = [...addresses].reverse().find((a) => a != null) ?? null;
+    return found ? friendlyAddress(found) : null;
+  };
+  const flaggedAddressOf = async (method: string) => {
+    const stack = await runGetter(house, method);
+    const set = (stackInts(stack)[0] ?? 0n) !== 0n;
+    const found = [...stackAddresses(stack)].reverse().find((a) => a != null) ?? null;
+    return set && found ? friendlyAddress(found) : null;
+  };
+  next.owner = await addressOf("owner");
+  next.keeper = await readKeeper(house).catch(() => null);
+  next.token = await flaggedAddressOf("token");
+  next.houseJettonWallet = await flaggedAddressOf("houseJettonWallet");
+  next.dead = await flaggedAddressOf("deadWallet");
+  next.bank = formatUnits(await readInt(house, "bank"));
+  next.burned = formatUnits(await readInt(house, "burned"));
+  next.nonce = (await readInt(house, "nonce")).toString();
+  next.stakerPot = formatUnits(await readInt(house, "stakerPot"));
+  next.buyback = formatUnits(await readInt(house, "buybackBalance"));
+  next.reserved = formatUnits(await readInt(house, "reserved"));
+  next.deadPending = formatUnits(await readInt(house, "deadPending").catch(() => 0n));
+  next.pendingCount = Number(await readInt(house, "pendingCount").catch(() => 0n));
+  next.chainCommitment = await readChainCommitment(house).catch(() => null);
+  next.revealsLeft = await readRevealsLeft(house).catch(() => null);
+  next.chainActive = next.chainCommitment != null && (next.revealsLeft ?? 0) > 0;
+  next.nextChainSet = (await readInt(house, "nextChainSet").catch(() => 0n)) !== 0n;
+}
+
 /* ------------------------------------------------------------------ */
 /* The store                                                           */
 /* ------------------------------------------------------------------ */
@@ -295,7 +475,16 @@ export const useFloor = create<FloorState>((set, get) => ({
   dead: null,
   token: null,
   owner: null,
-  fortuna: FORTUNA_ADDRESS,
+  keeper: null,
+  chainCommitment: null,
+  revealsLeft: null,
+  chainActive: null,
+  nextChainSet: null,
+  nextReveals: null,
+  pendingCount: null,
+  deadPending: null,
+  pendingRound: loadStored<PendingRound>(PENDING_KEY),
+  lastVerification: loadStored<RoundVerification>(VERIFY_KEY),
   houseJettonWallet: null,
   houseRead: HOUSE_ADDRESS ? "reading" : "not-deployed",
   notice: { tone: "idle", text: "" },
@@ -368,6 +557,14 @@ export const useFloor = create<FloorState>((set, get) => ({
       dead: null,
       token: null,
       owner: null,
+      keeper: null,
+      chainCommitment: null,
+      revealsLeft: null,
+      chainActive: null,
+      nextChainSet: null,
+      nextReveals: null,
+      pendingCount: null,
+      deadPending: null,
       houseJettonWallet: null,
       vault: null,
       vaultRaw: null,
@@ -406,34 +603,66 @@ export const useFloor = create<FloorState>((set, get) => ({
       }
 
       // One getter for the whole desk — no nine-call burst to rate-limit.
-      // houseData: (owner, fortuna, tokenSet, token, walletSet,
-      // houseJettonWallet, deadSet, dead, bank, burned, nonce,
-      // stakerPot, buybackBalance, reserved)
-      const read = cursor(await runGetter(house, "houseData"));
-      const owner = read.address();
-      const fortuna = read.address();
-      const tokenSet = read.int() !== 0n;
-      const token = read.address();
-      const walletSet = read.int() !== 0n;
-      const houseJettonWallet = read.address();
-      const deadSet = read.int() !== 0n;
-      const dead = read.address();
+      // houseData, exact order: (owner, keeper, tokenSet, token,
+      // walletSet, houseJettonWallet, deadSet, dead, bank, burned,
+      // nonce, stakerPot, buybackBalance, reserved, deadPending,
+      // chainActive, chainCommitment, revealsLeft, nextChainSet,
+      // nextCommitment, nextReveals, pendingCount, headNonce).
+      // The keeper, commitment and reveals-left are
+      // then confirmed through their own getters, and if houseData
+      // ever answers in a shape we do not know, the desk falls back
+      // to reading every value through its own getter, one at a time.
       const next: Partial<FloorState> = {
-        owner: owner ? friendlyAddress(owner) : null,
-        fortuna: fortuna ? friendlyAddress(fortuna) : FORTUNA_ADDRESS,
-        token: tokenSet && token ? friendlyAddress(token) : null,
-        houseJettonWallet:
-          walletSet && houseJettonWallet ? friendlyAddress(houseJettonWallet) : null,
-        dead: deadSet && dead ? friendlyAddress(dead) : null,
-        bank: formatUnits(read.int()),
-        burned: formatUnits(read.int()),
-        nonce: read.int().toString(),
-        stakerPot: formatUnits(read.int()),
-        buyback: formatUnits(read.int()),
-        reserved: formatUnits(read.int()),
         houseTon: formatUnits(houseAccount.balance),
         houseRead: "live",
       };
+      try {
+        const stack = await runGetter(house, "houseData");
+        const read = cursor(stack);
+        const owner = read.address();
+        const keeper = read.address();
+        const tokenSet = read.int() !== 0n;
+        const token = read.address();
+        const walletSet = read.int() !== 0n;
+        const houseJettonWallet = read.address();
+        const deadSet = read.int() !== 0n;
+        const dead = read.address();
+        next.owner = owner ? friendlyAddress(owner) : null;
+        next.keeper = keeper ? friendlyAddress(keeper) : null;
+        next.token = tokenSet && token ? friendlyAddress(token) : null;
+        next.houseJettonWallet =
+          walletSet && houseJettonWallet ? friendlyAddress(houseJettonWallet) : null;
+        next.dead = deadSet && dead ? friendlyAddress(dead) : null;
+        next.bank = formatUnits(read.int());
+        next.burned = formatUnits(read.int());
+        next.nonce = read.int().toString();
+        next.stakerPot = formatUnits(read.int());
+        next.buyback = formatUnits(read.int());
+        next.reserved = formatUnits(read.int());
+        next.deadPending = formatUnits(read.int());
+        next.chainActive = read.int() !== 0n;
+        const commitment = read.int();
+        next.chainCommitment = commitment === 0n ? null : uint256Hex(commitment);
+        next.revealsLeft = Number(read.int());
+        next.nextChainSet = read.int() !== 0n;
+        read.int(); // nextCommitment: the desk only needs that it is set
+        next.nextReveals = Number(read.int());
+        next.pendingCount = Number(read.int());
+        read.int(); // headNonce
+      } catch {
+        await readHouseByGetters(house, next);
+      }
+      // The fairness chain, confirmed through its own getters. A
+      // failed confirmation keeps whatever houseData said.
+      try {
+        next.keeper = await readKeeper(house);
+      } catch { /* keep the houseData value */ }
+      try {
+        next.chainCommitment = await readChainCommitment(house);
+      } catch { /* keep the houseData value */ }
+      try {
+        next.revealsLeft = await readRevealsLeft(house);
+      } catch { /* keep the houseData value */ }
 
       if (account) {
         // Sequential, small reads — each already retries/falls back.
@@ -529,7 +758,7 @@ export const useFloor = create<FloorState>((set, get) => ({
       set({ notice: { tone: "err", text: "That is not a TON address. Paste the full RISER jetton address." } });
       return;
     }
-    const forbidden = forbiddenConfigAddress(address, get().account);
+    const forbidden = forbiddenConfigAddress(address, get().account, get().keeper);
     if (forbidden) {
       set({
         notice: {
@@ -576,7 +805,7 @@ export const useFloor = create<FloorState>((set, get) => ({
       set({ notice: { tone: "err", text: "That is not a TON address. Paste the full house jetton wallet address." } });
       return;
     }
-    const forbidden = forbiddenConfigAddress(address, get().account);
+    const forbidden = forbiddenConfigAddress(address, get().account, get().keeper);
     if (forbidden || sameAddress(address.toRawString(), get().token)) {
       set({
         notice: {
@@ -621,19 +850,83 @@ export const useFloor = create<FloorState>((set, get) => ({
     );
   },
 
-  reclaim: async (queryId) => {
-    const text = queryId.trim();
-    if (!/^\d+$/.test(text)) {
-      set({ notice: { tone: "err", text: "Enter the round number you want to reclaim." } });
+  setKeeper: async (keeper) => {
+    const address = parseAddress(keeper);
+    if (!address) {
+      set({ notice: { tone: "err", text: "That is not a TON address. Paste the full keeper wallet address." } });
+      return;
+    }
+    if (sameAddress(address.toRawString(), HOUSE_ADDRESS)) {
+      set({ notice: { tone: "err", text: "That is the house itself, not a keeper wallet. Nothing was sent." } });
+      return;
+    }
+    if (sameAddress(address.toRawString(), get().token)) {
+      set({ notice: { tone: "err", text: "That is the RISER token, not a keeper wallet. Nothing was sent." } });
+      return;
+    }
+    if (sameAddress(address.toRawString(), get().houseJettonWallet)) {
+      set({ notice: { tone: "err", text: "That is the house jetton wallet, not a keeper wallet. Nothing was sent." } });
       return;
     }
     await houseMessage(
       get,
       set,
-      "Reclaim that round. If Fortuna never answered, the stake returns to your vault.",
-      "0.1",
-      beginCell().storeUint(OPCODES.Reclaim, 32).storeUint(BigInt(text), 64).endCell(),
+      "Set the keeper wallet. The keeper reveals the house secret for each round, so only set a wallet you control.",
+      "0.05",
+      beginCell().storeUint(OPCODES.SetKeeper, 32).storeAddress(address).endCell(),
     );
+  },
+
+  timeoutSettle: async (queryId) => {
+    const text = queryId.trim();
+    if (!/^\d+$/.test(text)) {
+      set({ notice: { tone: "err", text: "Enter the round number." } });
+      return;
+    }
+    const account = get().account;
+    const sent = await houseMessage(
+      get,
+      set,
+      "Claim the maximum payout for that round. The house did not reveal in time, so the round pays its maximum into the vault.",
+      PLAY_ATTACH,
+      beginCell().storeUint(OPCODES.TimeoutSettle, 32).storeUint(BigInt(text), 64).endCell(),
+    );
+    // When this round is the one on screen, the play watcher is
+    // already polling and will show the settlement. Otherwise watch
+    // briefly here so the claim still lands on screen.
+    if (!sent || !account || get().pendingRound?.queryId === text) return;
+    for (let i = 0; i < 20; i += 1) {
+      await sleep(3000);
+      try {
+        const last = await readLast(account);
+        if (last && last.queryId === BigInt(text)) {
+          const verification: RoundVerification = {
+            queryId: text,
+            commitmentBefore: get().pendingRound?.commitmentBefore ?? null,
+            reveal: last.reveal != null ? uint256Hex(last.reveal) : null,
+            playerSeed: last.playerSeed != null ? uint256Hex(last.playerSeed) : null,
+            beta: uint256Hex(last.beta),
+            payout: formatUnits(last.payout),
+            player: account,
+            game: Number(last.game),
+            choice: Number(last.choice),
+            timedOut: last.timedOut,
+          };
+          storeValue(VERIFY_KEY, verification);
+          set({
+            lastVerification: verification,
+            notice: {
+              tone: "ok",
+              text: `Settled at the maximum. Payout ${formatUnits(last.payout)} RISER returned to your vault.`,
+            },
+          });
+          await get().refresh();
+          return;
+        }
+      } catch {
+        /* keep watching; one failed read settles nothing */
+      }
+    }
   },
 
   playOnChain: async (table, mark, stake, picks) => {
@@ -650,12 +943,43 @@ export const useFloor = create<FloorState>((set, get) => ({
       set({ notice: { tone: "err", text: "Enter a RISER stake greater than zero." } });
       return null;
     }
+    if (
+      !get().chainCommitment ||
+      get().chainActive === false ||
+      (get().revealsLeft ?? 0) <= (get().pendingCount ?? 0)
+    ) {
+      set({
+        notice: {
+          tone: "err",
+          text: "House is preparing the next fairness chain. Live rounds open again as soon as it is committed.",
+        },
+      });
+      return null;
+    }
+
+    // Your seed for this round, made here in the browser. It mixes
+    // with the house reveal, so neither side can steer the result.
+    const playerSeed = randomPlayerSeed();
 
     let before: bigint | null = null;
     try {
       before = (await readLast(account))?.queryId ?? null;
     } catch {
       before = null;
+    }
+    // The chain head before this round: the reveal must hash back to
+    // exactly this, which is how the round is checked afterwards.
+    let commitmentBefore = get().chainCommitment;
+    try {
+      commitmentBefore = (await readChainCommitment(house)) ?? commitmentBefore;
+    } catch {
+      /* the last good read stands */
+    }
+    let nonceBefore: bigint | null = null;
+    try {
+      nonceBefore = await readInt(house, "nonce");
+    } catch {
+      nonceBefore = get().nonce != null ? BigInt(get().nonce as string) : null;
     }
 
     const cell = beginCell()
@@ -664,41 +988,129 @@ export const useFloor = create<FloorState>((set, get) => ({
       .storeUint(choice, 16)
       .storeCoins(stakeUnits)
       .storeUint(picksMask(picks), 64)
+      .storeUint(playerSeed, 256)
       .endCell();
 
     set({
       notice: {
         tone: "pending",
-        text: "Confirm the round in your wallet. It carries 0.35 TON for the Fortuna VRF fee, the answer, and a small reserve.",
+        text: "Confirm the round in your wallet. 0.005 GRAM network fee, unused part returned. The stake itself comes out of your vault in RISER.",
       },
     });
     try {
-      await sendMessage(HOUSE_ADDRESS, "0.35", cell);
+      await sendMessage(HOUSE_ADDRESS, PLAY_ATTACH, cell);
     } catch (error) {
       set({ notice: { tone: "err", text: failText(error) } });
       return null;
     }
 
-    set({ notice: { tone: "pending", text: "Waiting for Fortuna VRF…" } });
-    const deadline = Date.now() + 3 * 60_000;
-    while (Date.now() < deadline) {
+    const sentAt = Date.now();
+    const pending: PendingRound = {
+      queryId: null,
+      deadline: Math.floor(sentAt / 1000) + REVEAL_TIMEOUT_SECONDS,
+      playerSeed: uint256Hex(playerSeed),
+      commitmentBefore,
+      table,
+      stake,
+      maxPayout: null,
+      sentAt,
+    };
+    storeValue(PENDING_KEY, pending);
+    set({
+      pendingRound: pending,
+      notice: { tone: "pending", text: "Waiting for the house reveal…" },
+    });
+
+    // Poll for the settlement. The keeper normally reveals within
+    // seconds; if the deadline passes with no reveal, the round can
+    // be claimed at its maximum payout and this watcher keeps
+    // listening a little past the deadline for that claim to land.
+    const watchUntil = sentAt + (REVEAL_TIMEOUT_SECONDS + 180) * 1000;
+    // The commitment advances with every reveal ahead of this round,
+    // so keep the latest one seen while waiting: the last value
+    // before this round settles is the one its reveal must hash to.
+    let latestCommitment = commitmentBefore;
+    while (Date.now() < watchUntil) {
       await sleep(3000);
       try {
+        const seen = await readChainCommitment(house).catch(() => null);
+        if (seen) latestCommitment = seen;
+        // Find our round number and its true deadline, once.
+        const current = get().pendingRound;
+        if (current && current.queryId == null && nonceBefore != null) {
+          const nonceNow = await readInt(house, "nonce").catch(() => nonceBefore);
+          for (let id = nonceBefore + 1n; id <= nonceNow && id <= nonceBefore + 10n; id += 1n) {
+            const found = await readPending(id).catch(() => null);
+            if (
+              found &&
+              (found.playerSeed === playerSeed ||
+                (found.playerSeed == null && sameAddress(found.player, account)))
+            ) {
+              const updated: PendingRound = {
+                ...current,
+                queryId: id.toString(),
+                deadline: found.deadline ?? current.deadline,
+                maxPayout: formatUnits(found.maxPayout),
+              };
+              storeValue(PENDING_KEY, updated);
+              set({ pendingRound: updated });
+              break;
+            }
+          }
+        }
+
         const last = await readLast(account);
-        if (last && last.beta !== 0n && (before == null || last.queryId !== before)) {
+        const ours =
+          last != null &&
+          (before == null || last.queryId !== before) &&
+          (last.playerSeed == null ||
+            last.playerSeed === playerSeed ||
+            get().pendingRound?.queryId === last.queryId.toString());
+        if (last && ours) {
+          const timedOut = last.timedOut;
+          const revealHex =
+            last.reveal != null && last.reveal !== 0n ? uint256Hex(last.reveal) : null;
+          const expectedCommitment =
+            last.reveal != null && last.reveal !== 0n ? chainHashHex(last.reveal) : null;
+          const verification: RoundVerification = {
+            queryId: last.queryId.toString(),
+            // A commitment read after the reveal already equals the
+            // reveal itself; that is "not captured", not a mismatch.
+            commitmentBefore:
+              expectedCommitment != null &&
+              (latestCommitment === expectedCommitment ||
+                commitmentBefore === expectedCommitment)
+                ? expectedCommitment
+                : latestCommitment === revealHex
+                  ? null
+                  : latestCommitment,
+            reveal: revealHex,
+            playerSeed: uint256Hex(last.playerSeed ?? playerSeed),
+            beta: uint256Hex(last.beta),
+            payout: formatUnits(last.payout),
+            player: account,
+            game: Number(last.game),
+            choice: Number(last.choice),
+            timedOut,
+          };
+          storeValue(VERIFY_KEY, verification);
+          storeValue(PENDING_KEY, null);
+          set({ pendingRound: null, lastVerification: verification });
           const payout = Number(formatUnits(last.payout));
-          const shown = showFromBeta(table, mark, stake, picks, last.beta);
+          const shown = timedOut ? null : showFromBeta(table, mark, stake, picks, last.beta);
           await get().refresh();
           set({
             notice: {
               tone: "ok",
-              text: `Settled on TON. Payout ${formatUnits(last.payout)} RISER returned to your vault.`,
+              text: timedOut
+                ? `House didn't reveal in time, so the round paid its maximum. Payout ${formatUnits(last.payout)} RISER returned to your vault.`
+                : `Settled on TON. Payout ${formatUnits(last.payout)} RISER returned to your vault.`,
             },
           });
           if (shown) return applyChainPayout(shown, payout);
           return {
             stake,
-            result: "Settled on TON",
+            result: timedOut ? "Maximum payout — house did not reveal" : "Settled on TON",
             payout,
             tone: payout > stake ? "gain" : payout === stake ? "push" : "loss",
           };
@@ -710,7 +1122,7 @@ export const useFloor = create<FloorState>((set, get) => ({
     set({
       notice: {
         tone: "err",
-        text: "Fortuna has not answered yet, so no result is shown. Your stake stays with the house until the round settles, and you can reclaim it from the wallet page if it never lands.",
+        text: "House didn't reveal in time — claim max payout with the button on this table. Your stake and the maximum payout stay set aside in the house until you claim.",
       },
     });
     await get().refresh();
@@ -724,14 +1136,14 @@ async function houseMessage(
   label: string,
   tonAmount: string,
   cell: Cell,
-) {
+): Promise<boolean> {
   if (!get().account) {
     set({ notice: { tone: "err", text: "Connect a TON wallet first." } });
-    return;
+    return false;
   }
   if (!houseAddress()) {
     set({ notice: { tone: "err", text: "The house is not deployed on TON yet, so there is nowhere to send this." } });
-    return;
+    return false;
   }
   set({ notice: { tone: "pending", text: `${label} Confirm it in your wallet.` } });
   try {
@@ -744,8 +1156,10 @@ async function houseMessage(
     });
     await sleep(4000);
     await get().refresh();
+    return true;
   } catch (error) {
     set({ notice: { tone: "err", text: failText(error) } });
+    return false;
   }
 }
 

@@ -26,6 +26,7 @@ import {
 import { HOUSE_ADDRESS, isOnChainTable } from "@/lib/chain";
 import { parseUnits, useFloor } from "@/lib/floor-store";
 import { cn } from "@/lib/utils";
+import { PendingRoundBanner, VerifyPanel } from "@/components/fairness";
 
 const REDS = new Set([1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36]);
 
@@ -58,21 +59,36 @@ export function Board({ table }: { table: TableDef }) {
   const token = useFloor((s) => s.token);
   const houseRead = useFloor((s) => s.houseRead);
   const vaultRaw = useFloor((s) => s.vaultRaw);
+  const chainCommitment = useFloor((s) => s.chainCommitment);
+  const revealsLeft = useFloor((s) => s.revealsLeft);
+  const chainActive = useFloor((s) => s.chainActive);
+  const pendingCount = useFloor((s) => s.pendingCount);
+  const pendingRound = useFloor((s) => s.pendingRound);
   const playOnChain = useFloor((s) => s.playOnChain);
 
   const onChainTable = isOnChainTable(table.id);
   const stakeUnits = parseUnits(stake || "0");
   const vaultCovers =
     vaultRaw != null && stakeUnits != null && stakeUnits > 0n && BigInt(vaultRaw) >= stakeUnits;
-  const live = Boolean(
+  const chainReady = Boolean(
+    chainCommitment &&
+      chainActive !== false &&
+      revealsLeft != null &&
+      revealsLeft > (pendingCount ?? 0),
+  );
+  const allReserved = Boolean(
+    chainCommitment && revealsLeft != null && revealsLeft > 0 && !chainReady,
+  );
+  const otherwiseLive = Boolean(
     onChainTable && HOUSE_ADDRESS && houseRead === "live" && token && account && vaultCovers,
   );
+  const live = otherwiseLive && chainReady;
 
   useEffect(() => {
     if (phase !== "dealing") return;
     const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const spin = window.setInterval(() => setTick((n) => n + 1), reduce ? 1000 : 90);
-    // A live TON round settles when Fortuna answers, not on this timer.
+    // A live TON round settles when the house reveals, not on this timer.
     const done = waiting ? undefined : window.setTimeout(() => finish(), reduce ? 0 : 1100);
     return () => {
       window.clearInterval(spin);
@@ -120,7 +136,11 @@ export function Board({ table }: { table: TableDef }) {
         if (settled) settle(settled);
         else {
           setPhase("idle");
-          setNote("The round did not settle on this table. Read the message at the top of the page before playing again.");
+          setNote(
+            useFloor.getState().pendingRound
+              ? "Your round is still with the house. If it does not reveal in time, claim the maximum payout below."
+              : "The round did not settle on this table. Read the message at the top of the page before playing again.",
+          );
         }
       })();
     }
@@ -297,7 +317,7 @@ export function Board({ table }: { table: TableDef }) {
   const dealing = phase === "dealing";
   const dice = show?.dice ?? (dealing && table.id === "dice" ? (([1 + (tick % 6), 1 + ((tick * 3) % 6)] as [number, number])) : ([1, 1] as [number, number]));
   const reels = show?.reels ?? (dealing ? (["7", "BAR", "GEM"] as [string, string, string]) : undefined);
-  const status = waiting ? "Waiting for Fortuna VRF…" : phase === "dealing" ? "Dealing" : phase === "live" ? "In play" : phase === "settled" ? "Settled" : "Idle";
+  const status = waiting ? "Waiting for the house reveal…" : phase === "dealing" ? "Dealing" : phase === "live" ? "In play" : phase === "settled" ? "Settled" : "Idle";
 
   return (
     <div className="game-layout">
@@ -386,16 +406,22 @@ export function Board({ table }: { table: TableDef }) {
             {note ? <p className="text-xs text-loss">{note}</p> : null}
             {phase !== "live" && (
               <button type="button" className="pill" onClick={begin} disabled={phase === "dealing"}>
-                {waiting ? "Waiting for Fortuna VRF…" : phase === "dealing" ? "Dealing" : "Play"}
+                {waiting ? "Waiting for the house reveal…" : phase === "dealing" ? "Dealing" : "Play"}
               </button>
             )}
             <p className="text-xs text-muted">
               {!onChainTable
                 ? "This table settles on this device for now. No RISER moves on TON for this round."
                 : live
-                  ? "Live on TON. Play sends this round to the house, Fortuna VRF settles it, and the payout returns to your vault. The round carries 0.35 TON for the VRF fee, the answer, and a small reserve."
-                  : "Preview round. No RISER moves until the house and the RISER token are live on TON, your wallet is connected, and your vault covers the stake."}
+                  ? `Live on TON. Play sends this round and a fresh seed from your browser to the house, the house reveals its next secret, and the payout returns to your vault. 0.005 GRAM network fee, unused part returned.${revealsLeft != null ? ` Fairness chain: ${revealsLeft.toLocaleString()} reveals left.` : ""}`
+                  : otherwiseLive && allReserved
+                    ? "Every reveal in the current fairness chain is reserved for a round already playing. Live rounds open again as soon as one settles — this round is a preview and no RISER moves."
+                    : otherwiseLive
+                      ? "House is preparing the next fairness chain. Live rounds open again as soon as it is committed — this round is a preview and no RISER moves."
+                    : "Preview round. No RISER moves until the house and the RISER token are live on TON, your wallet is connected, and your vault covers the stake."}
             </p>
+            {pendingRound ? <PendingRoundBanner /> : null}
+            <VerifyPanel />
           </div>
         </div>
       </div>

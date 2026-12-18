@@ -1,8 +1,9 @@
 import { Link } from "@/lib/router";
 import { Board } from "@/components/boards";
 import { tableById } from "@/data/tables";
+import { ChainChip } from "@/components/fairness";
 
-/** Tables that settle on TON through Fortuna once the house and token are live. */
+/** Tables that settle on TON through the hash-chain house once it and the token are live. */
 const ON_TON = new Set(["roulette", "dice", "slots", "plinko", "keno", "baccarat", "hilo"]);
 
 export function TablePage({ id }: { id: string }) {
@@ -36,8 +37,9 @@ export function TablePage({ id }: { id: string }) {
         <div className="status-chips" aria-label="Table status">
           <span className={onTon ? "status-chip live" : "status-chip gold"}>
             <span className="dot" aria-hidden="true" />
-            {onTon ? "Settles on TON · Fortuna VRF" : "On this device for now — preview round"}
+            {onTon ? "Settles on TON · fairness chain" : "On this device for now — preview round"}
           </span>
+          {onTon ? <ChainChip /> : null}
           <span className="status-chip gold">
             {table.min} – {table.max} RISER
           </span>

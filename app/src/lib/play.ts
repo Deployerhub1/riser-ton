@@ -49,8 +49,9 @@ export function randInt(n: number) {
 export type Rand = (n: number) => number;
 
 /**
- * The seeded stream that reproduces a settled round from the Fortuna beta.
- * Draw number counter (starting at 0) for range n is
+ * The seeded stream that reproduces a settled round from its beta —
+ * the house reveal mixed with the player's seed. Draw number counter
+ * (starting at 0) for range n is
  * (hash of a cell holding beta as uint256 then counter as uint32, shifted
  * right by 192 bits) modulo n. The house contract draws in exactly this
  * order, so the table can show the same cards and numbers the house paid on.
@@ -483,8 +484,8 @@ export function dealTwoSeat(stake: number): Show {
 }
 
 /**
- * Reproduce the settled round for one of the seven TON tables from the
- * Fortuna beta, using the same draw order as the house contract:
+ * Reproduce the settled round for one of the seven TON tables from
+ * its beta, using the same draw order as the house contract:
  * dice two draws of 6, roulette one draw of 37, slots three draws of 6,
  * plinko eight draws of 2, keno rejection draws of 40 until 10 are unique,
  * baccarat rejection draws of 52 in deal order, hilo two distinct draws of 52.

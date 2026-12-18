@@ -3,6 +3,7 @@ import { Field, Figure, Ghost, Panel, Pill } from "@/components/ui";
 import { rawAddress } from "@/lib/chain";
 import { useFloor } from "@/lib/floor-store";
 import { faithBalance, faithFor, formatWhen, useSeatStore, type Term } from "@/lib/seat";
+import { PendingRoundBanner, VerifyPanel } from "@/components/fairness";
 
 const TERMS: Term[] = [7, 30, 90];
 
@@ -15,7 +16,7 @@ export function WalletPage() {
   const connect = useFloor((s) => s.connect);
   const deposit = useFloor((s) => s.deposit);
   const withdraw = useFloor((s) => s.withdraw);
-  const reclaim = useFloor((s) => s.reclaim);
+  const timeoutSettle = useFloor((s) => s.timeoutSettle);
   const houseRead = useFloor((s) => s.houseRead);
   const locks = useSeatStore((s) => s.locks);
   const spent = useSeatStore((s) => s.spent);
@@ -30,7 +31,7 @@ export function WalletPage() {
   const [pilgrimTerm, setPilgrimTerm] = useState<Term>(7);
   const [faithSpend, setFaithSpend] = useState("1");
   const [note, setNote] = useState("");
-  const [reclaimId, setReclaimId] = useState("");
+  const [claimId, setClaimId] = useState("");
   const tokenSet = Boolean(token);
   const mine = rawAddress(account) ?? undefined;
   const faith = faithBalance(locks, spent, rawAddress(account));
@@ -95,18 +96,22 @@ export function WalletPage() {
                 : "Deposit and withdraw stay shut until the owner sets the RISER address. Locks and pilgrimage are kept on this seat."}
             </p>
           ) : null}
+          <PendingRoundBanner />
           <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end">
             <label className="grid flex-1 gap-1">
-              <span className="label">Stuck round number</span>
-              <Field inputMode="numeric" value={reclaimId} onChange={(e) => setReclaimId(e.target.value)} aria-label="Round number to reclaim" />
+              <span className="label">Round number</span>
+              <Field inputMode="numeric" value={claimId} onChange={(e) => setClaimId(e.target.value)} aria-label="Round number to claim" />
             </label>
-            <Ghost disabled={!tokenSet || !reclaimId} onClick={() => void reclaim(reclaimId)}>Reclaim stake</Ghost>
+            <Ghost disabled={!tokenSet || !claimId} onClick={() => void timeoutSettle(claimId)}>Claim max payout</Ghost>
           </div>
           <p className="mt-3 text-xs text-muted">
-            If a round is still waiting for Fortuna long after you played, reclaim it here with its
-            round number. If Fortuna never answered, the stake returns to your vault. A settled
-            round cannot be reclaimed twice.
+            If the house did not reveal within 10 minutes of your round, claim it here with its
+            round number. It pays the maximum payout for that bet into your vault. A round that
+            already settled cannot be claimed again.
           </p>
+          <div className="mt-5">
+            <VerifyPanel />
+          </div>
         </Panel>
       )}
 

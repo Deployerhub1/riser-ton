@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Covenant Floor (Riser) CovenantHouse on TON — Tolk + Fortuna VRF",
+  "description": "Covenant Floor (Riser) CovenantHouse v3 on TON \u2014 Tolk + keeper hash-chain randomness",
   "scripts": {
     "compile": "node scripts/compile.mjs",
     "test": "node --test \"tests/*.test.mjs\"",

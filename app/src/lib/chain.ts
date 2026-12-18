@@ -18,9 +18,16 @@ export const HOUSE_ADDRESS: string = (import.meta.env.VITE_HOUSE_ADDRESS ?? "").
  */
 export const OWNER_ADDRESS: string = (import.meta.env.VITE_OWNER_ADDRESS ?? "").trim();
 
-export const FORTUNA_MAINNET = "UQAao6PxnFWUAPfPRPbWwe6ZZxMPrBhEhp4ISmwP1rIp8OLc";
-export const FORTUNA_TESTNET = "0QAHAhzkfTlT0xW4jL2tCkaOJRBPaWvASmdv8oVNsOHnkeYT";
-export const FORTUNA_ADDRESS = NETWORK === "testnet" ? FORTUNA_TESTNET : FORTUNA_MAINNET;
+/**
+ * Hash-chain fairness (contract v3). The house commits to a chain of
+ * secrets up front; each round the keeper reveals the next secret and
+ * the player's own seed mixes in. A round the house does not reveal
+ * within this window can be settled by anyone for the maximum payout.
+ */
+export const REVEAL_TIMEOUT_SECONDS = 600;
+
+/** Attached to every Play. The unused part is returned to the player. */
+export const PLAY_ATTACH = "0.005";
 
 export const TONCENTER_ENDPOINT =
   NETWORK === "testnet"
@@ -39,9 +46,14 @@ export const OPCODES = {
   SetDeadWallet: 0x52495303,
   Withdraw: 0x52495304,
   Play: 0x52495305,
-  Reclaim: 0x52495306,
   OwnerWithdrawBank: 0x52495307,
   OwnerWithdrawTon: 0x52495308,
+  /** Commit a fresh fairness chain. Owner or keeper. */
+  CommitChain: 0x52495309,
+  /** Settle a round the house did not reveal in time, at max payout. Anyone. */
+  TimeoutSettle: 0x5249530b,
+  /** Set the keeper wallet that reveals each round. Owner only. */
+  SetKeeper: 0x5249530c,
   /** Forward payload tag inside a jetton transfer that deposits into the vault. */
   Deposit: 0x52495344,
   /** Forward payload tag inside a jetton transfer that funds the house bank. */

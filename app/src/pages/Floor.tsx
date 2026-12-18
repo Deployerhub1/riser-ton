@@ -1,12 +1,13 @@
 import type { CSSProperties } from "react";
 import { Link } from "@/lib/router";
 import { tables, type TableId } from "@/data/tables";
-import { explorerAddressUrl, FORTUNA_ADDRESS, NETWORK, OWNER_ADDRESS, sameAddress } from "@/lib/chain";
+import { NETWORK, OWNER_ADDRESS, sameAddress } from "@/lib/chain";
+import { ChainChip, FairnessExplainer } from "@/components/fairness";
 import { useFloor } from "@/lib/floor-store";
 import { Figure, Panel } from "@/components/ui";
 import { TableArt } from "@/components/table-art";
 
-/** Tables that settle on TON through Fortuna once the house and token are live. */
+/** Tables that settle on TON through the hash-chain house once it and the token are live. */
 const ON_TON = new Set(["roulette", "dice", "slots", "plinko", "keno", "baccarat", "hilo"]);
 
 /**
@@ -134,15 +135,16 @@ export function Floor() {
             TON {NETWORK}
           </span>
           <span className="status-chip">{houseChip}</span>
-          <span className="status-chip gold">✦ Fortuna VRF</span>
+          <ChainChip />
           <span className="status-chip">◆ RISER only</span>
           <span className="status-chip">7 tables on-chain</span>
           <span className="status-chip gold">Loss split 70 / 15 / 10 / 5</span>
         </div>
         <p className="lede masthead-lede">
           Wagers come out of your RISER vault and wins return to that vault. Every live round is
-          settled on TON with randomness from Fortuna, and every loss is split in the open: bank,
-          burn, stakers, buyback.
+          settled on TON by a fairness chain the house commits to up front, mixed with a seed
+          from your own browser, and every loss is split in the open: bank, burn, stakers,
+          buyback.
           {houseRead === "not-deployed" ? (
             <>
               {" "}
@@ -178,8 +180,8 @@ export function Floor() {
             </span>
           </div>
           <p className="section-note">
-            Tables marked <span className="text-lime">On TON</span> settle through Fortuna once the
-            house is live. Tables marked <span className="text-gold">On this device</span> are
+            Tables marked <span className="text-lime">On TON</span> settle through the fairness
+            chain once the house is live. Tables marked <span className="text-gold">On this device</span> are
             preview rounds for now — no RISER moves on them yet.
           </p>
         </div>
@@ -276,14 +278,12 @@ export function Floor() {
             : "An empty bank stays empty. A failed read stays unread."}
         </p>
         <p className="mt-2 text-[13px] leading-relaxed text-muted">
-          Randomness by Fortuna, the threshold-BLS VRF on TON.{" "}
-          <a className="text-lime" href={explorerAddressUrl(FORTUNA_ADDRESS)} target="_blank" rel="noreferrer">
-            See Fortuna on the explorer
-          </a>
-          . Seven tables settle on TON once the house and token are live. The other five settle on
+          Seven tables settle on TON once the house and token are live. The other five settle on
           this device for now, and say so on the table.
         </p>
       </Panel>
+
+      <FairnessExplainer />
     </div>
   );
 }
