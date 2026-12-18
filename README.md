@@ -44,3 +44,5 @@ mistakenly set as token, v1 SetToken once-only; ~0.6 testnet TON stranded,
 recoverable only by temporarily pointing VITE_HOUSE_ADDRESS back at it and
 using OwnerWithdrawTon). Test RISER jetton (already created + minted):
 0QBGLdsY1W4L3qpLMDNUnt5RCXuzleFhMkey9nJPOK95_QSd.
+
+House v2 testnet: 0QDEPXQOWVXQcpMKCN8IDArpMDYoCkpTpWsXXRgiT6n2yUVk (v1 abandoned after wrong-token set).
