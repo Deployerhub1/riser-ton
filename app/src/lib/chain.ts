@@ -19,6 +19,16 @@ export const HOUSE_ADDRESS: string = (import.meta.env.VITE_HOUSE_ADDRESS ?? "").
 export const OWNER_ADDRESS: string = (import.meta.env.VITE_OWNER_ADDRESS ?? "").trim();
 
 /**
+ * The keeper bot wallet that reveals each round. Shown on the House desk
+ * with funding/SetKeeper steps while no fairness chain is committed.
+ * Override with VITE_KEEPER_ADDRESS when the bot wallet changes.
+ */
+export const KEEPER_BOT_ADDRESS: string = (
+  import.meta.env.VITE_KEEPER_ADDRESS ??
+  (NETWORK === "testnet" ? "0QD7jsaTSmAB-V2u-ZbWSxdcqwUVRi6tvRdAi2ZsZF8lrGK3" : "")
+).trim();
+
+/**
  * Hash-chain fairness (contract v5). The house commits to a chain of
  * secrets up front; each round the keeper reveals the next secret and
  * the player's own seed mixes in. A round the house does not reveal

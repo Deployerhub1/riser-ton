@@ -64,6 +64,11 @@ export function WalletPage() {
   const stakes = locks.filter((lock) => lock.kind === 0);
   const pilgrims = locks.filter((lock) => lock.kind === 1);
   const pilgrimFaith = faithFor(pilgrimAmount, pilgrimTerm);
+  const vaultUnits = vault == null ? null : parseUnits(vault);
+  const lockUnits = parseUnits(lockAmount);
+  const pilgrimUnits = parseUnits(pilgrimAmount);
+  const lockShort = vaultUnits != null && lockUnits != null && vaultUnits < lockUnits;
+  const pilgrimShort = vaultUnits != null && pilgrimUnits != null && vaultUnits < pilgrimUnits;
   const canDistribute =
     stakerUndistributed != null && Number(stakerUndistributed) > 0 &&
     totalWeighted != null && Number(totalWeighted) > 0;
@@ -78,7 +83,13 @@ export function WalletPage() {
     }
     void refreshV4();
     const timer = window.setInterval(() => setNow(Math.floor(Date.now() / 1000)), 30000);
-    return () => window.clearInterval(timer);
+    // Locks/faith land on-chain seconds after the wallet confirms;
+    // keep reading them back so a landed lock never looks like a preview.
+    const poll = window.setInterval(() => void refreshV4(), 15000);
+    return () => {
+      window.clearInterval(timer);
+      window.clearInterval(poll);
+    };
   }, [refreshV4]);
 
   async function run(work: () => Promise<boolean>) {
@@ -186,10 +197,17 @@ export function WalletPage() {
             <span className="label">Principal · RISER from your vault</span>
             <Field inputMode="decimal" value={lockAmount} onChange={(e) => setLockAmount(e.target.value)} aria-label="Lock amount" />
           </label>
-          <Pill disabled={!live || busy} onClick={() => void run(() => lockRiser(lockAmount, lockTerm, "stake"))}>
+          <Pill disabled={!live || busy || lockShort} onClick={() => void run(() => lockRiser(lockAmount, lockTerm, "stake"))}>
             {busy ? "Waiting for wallet…" : "Lock on TON"}
           </Pill>
         </div>
+        <p className="mt-3 text-xs text-muted">
+          Your vault holds {vault ?? "reading"} RISER — locks come out of the vault, not your
+          wallet.
+          {lockShort
+            ? ` That is less than the ${lockAmount} RISER above, so this lock cannot start. Deposit RISER into your vault first (top of this page), then lock.`
+            : ""}
+        </p>
         {!live ? (
           <p className="mt-3 text-xs text-muted">
             Preview only until the house and RISER token are live on TON and your wallet is
@@ -239,10 +257,17 @@ export function WalletPage() {
             <span className="label">Lock · RISER from your vault</span>
             <Field inputMode="decimal" value={pilgrimAmount} onChange={(e) => setPilgrimAmount(e.target.value)} aria-label="Pilgrimage amount" />
           </label>
-          <Pill disabled={!live || busy} onClick={() => void run(() => lockRiser(pilgrimAmount, pilgrimTerm, "pilgrimage"))}>
+          <Pill disabled={!live || busy || pilgrimShort} onClick={() => void run(() => lockRiser(pilgrimAmount, pilgrimTerm, "pilgrimage"))}>
             {busy ? "Waiting for wallet…" : "Begin on TON"}
           </Pill>
         </div>
+        <p className="mt-3 text-xs text-muted">
+          Your vault holds {vault ?? "reading"} RISER — a pilgrimage locks out of the vault, not
+          your wallet.
+          {pilgrimShort
+            ? ` That is less than the ${pilgrimAmount} RISER above, so this pilgrimage cannot start. Deposit RISER into your vault first (top of this page), then begin.`
+            : ""}
+        </p>
         <p className="mt-3 text-xs text-muted">
           Faith held on TON: {account ? (faith ?? "reading") : "connect to read"}. Spend it in
           the Chapel's holy lottery.

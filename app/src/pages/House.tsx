@@ -5,6 +5,7 @@ import { Field, Figure, Ghost, Panel, Pill } from "@/components/ui";
 import {
   explorerAddressUrl,
   HOUSE_ADDRESS,
+  KEEPER_BOT_ADDRESS,
   NETWORK,
   OWNER_ADDRESS,
   sameAddress,
@@ -440,7 +441,8 @@ export function HousePage() {
   const [tokenNote, setTokenNote] = useState("");
   const [checkingToken, setCheckingToken] = useState(false);
   const [deadInput, setDeadInput] = useState("");
-  const [keeperInput, setKeeperInput] = useState("");
+  const [keeperInput, setKeeperInput] = useState(KEEPER_BOT_ADDRESS);
+  const [keeperCopied, setKeeperCopied] = useState(false);
   const [walletInput, setWalletInput] = useState("");
   const [walletNote, setWalletNote] = useState("");
   const [fund, setFund] = useState("");
@@ -658,9 +660,42 @@ export function HousePage() {
                 : " No next chain is committed yet — commit one before this chain empties or live rounds pause."}
             </>
           ) : (
-            "No fairness chain is committed right now, so live rounds are shut and players see “House is preparing the next fairness chain”. Commit a chain from the keeper service to open play."
+            "No fairness chain is committed right now, so every table is preview-only. Two owner steps open live play — the keeper does the rest by itself:"
           )}
         </p>
+        {!(chainCommitment && revealsLeft != null && revealsLeft > 0) && KEEPER_BOT_ADDRESS ? (
+          <div className="mt-3 grid gap-2 text-xs leading-relaxed text-muted">
+            <p>
+              <strong className="text-parchment">Step 1 — fund the keeper bot</strong> with 1{" "}
+              {NETWORK === "testnet" ? "testnet " : ""}GRAM for reveal gas:{" "}
+              <span className="mono break-all text-lime">{KEEPER_BOT_ADDRESS}</span>{" "}
+              <button
+                type="button"
+                className="text-lime underline"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(KEEPER_BOT_ADDRESS);
+                  setKeeperCopied(true);
+                }}
+              >
+                {keeperCopied ? "Copied" : "Copy address"}
+              </button>
+            </p>
+            <p>
+              <strong className="text-parchment">Step 2 — set it as keeper</strong> below (the address
+              is already filled in), and confirm in your owner wallet.
+              {keeper && sameAddress(keeper, KEEPER_BOT_ADDRESS)
+                ? " Done — the house already points at the keeper bot."
+                : keeper && sameAddress(keeper, account)
+                  ? " Right now the house still points at your owner wallet, so no chain can commit."
+                  : ""}
+            </p>
+            <p>
+              <strong className="text-parchment">Then wait ~a minute.</strong> The keeper commits the
+              fairness chain automatically once it is funded and set — reveals appear here and
+              every table goes live. Nothing else to sign.
+            </p>
+          </div>
+        ) : null}
         <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
           <label className="grid flex-1 gap-1">
             <span className="label">Keeper wallet</span>
@@ -792,7 +827,10 @@ export function HousePage() {
           Sends RISER from the house bank back to your owner wallet. Bank: {bank ?? "unread"} RISER.
           Set aside for rounds still playing: {reserved ?? "unread"} RISER — that part can never be
           taken out until those rounds settle. You can take out up to {withdrawable ?? "—"} RISER
-          right now. It carries 0.2 TON for gas.
+          right now. It carries 0.02 GRAM for gas — your wallet preview shows only that GRAM
+          leg, because the RISER leg moves inside the house, from its jetton wallet to yours. The
+          GRAM in the house is its gas float for jetton messages and refunds; take spare GRAM out
+          with the panel below (0.1 GRAM always stays).
         </p>
         <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
           <label className="grid flex-1 gap-1">

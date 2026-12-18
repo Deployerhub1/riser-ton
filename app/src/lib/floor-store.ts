@@ -987,8 +987,8 @@ export const useFloor = create<FloorState>((set, get) => ({
     await houseMessage(
       get,
       set,
-      "Take RISER out of the house bank into your wallet. Money set aside for rounds still playing stays in the bank.",
-      "0.2",
+      "Take RISER out of the house bank into your wallet. Money set aside for rounds still playing stays in the bank. The 0.02 GRAM attached is gas only — your wallet preview shows just that GRAM leg; the RISER leg moves inside the house, from its jetton wallet to yours.",
+      "0.02",
       beginCell().storeUint(OPCODES.OwnerWithdrawBank, 32).storeCoins(units).endCell(),
     );
   },
@@ -1017,8 +1017,8 @@ export const useFloor = create<FloorState>((set, get) => ({
     await houseMessage(
       get,
       set,
-      "Withdraw from the vault to your wallet.",
-      "0.2",
+      "Withdraw from the vault to your wallet. The 0.02 GRAM attached is gas only; the RISER leg moves inside the house to your jetton wallet.",
+      "0.02",
       beginCell().storeUint(OPCODES.Withdraw, 32).storeCoins(units).endCell(),
     );
   },
@@ -1388,6 +1388,8 @@ export const useFloor = create<FloorState>((set, get) => ({
       set({ notice: { tone: "err", text: `Your vault needs ${formatUnits(units)} RISER for this lock. Deposit first.` } });
       return false;
     }
+    const beforeIds = new Set(get().locks.map((row) => row.id));
+    const beforeFaith = BigInt(get().faith ?? "0");
     const sent = await houseMessage(
       get, set,
       kind === "pilgrimage"
@@ -1397,8 +1399,44 @@ export const useFloor = create<FloorState>((set, get) => ({
       beginCell().storeUint(kind === "pilgrimage" ? OPCODES.Pilgrimage : OPCODES.Lock, 32).storeCoins(units).storeUint(days, 16).endCell(),
       { sleepMs: 2500 },
     );
-    if (sent) await get().refreshV4();
-    return sent;
+    if (!sent) return false;
+    // Wallet confirmation only means the message was sent. The house
+    // takes a few seconds to take it in, so poll the chain until the
+    // new lock (and faith, for a pilgrimage) actually reads back —
+    // otherwise the page keeps showing the old "none open / faith 0"
+    // and a landed lock looks like a preview.
+    set({ notice: { tone: "pending", text: "Sent. Waiting for the house to record your lock on TON…" } });
+    for (let i = 0; i < 20; i += 1) {
+      await get().refreshV4();
+      const fresh = get().locks.find(
+        (row) => !beforeIds.has(row.id) && row.kind === (kind === "pilgrimage" ? 1 : 0),
+      );
+      if (fresh) {
+        await get().refresh();
+        set({
+          notice: {
+            tone: "ok",
+            text: kind === "pilgrimage"
+              ? `Pilgrimage recorded on TON — lock #${fresh.id}, ${formatUnits(BigInt(fresh.amountRaw))} RISER for ${fresh.days} days, faith now ${get().faith ?? fresh.faith}.`
+              : `Lock recorded on TON — lock #${fresh.id}, ${formatUnits(BigInt(fresh.amountRaw))} RISER for ${fresh.days} days.`,
+          },
+        });
+        return true;
+      }
+      if (kind === "pilgrimage" && BigInt(get().faith ?? "0") > beforeFaith) {
+        await get().refresh();
+        set({ notice: { tone: "ok", text: `Pilgrimage recorded on TON — faith now ${get().faith}.` } });
+        return true;
+      }
+      await sleep(3000);
+    }
+    set({
+      notice: {
+        tone: "err",
+        text: "Your wallet sent it, but the house has not recorded a new lock after a minute. Check your vault balance covers the amount, then refresh — do not send again until you have checked, or you may lock twice.",
+      },
+    });
+    return false;
   },
 
   unlockRiser: async (lockId) => {

@@ -912,7 +912,7 @@ export function Board({ table }: { table: TableDef }) {
                   : otherwiseLive && allReserved
                     ? "Every reveal in the current fairness chain is reserved for a round already playing. Live rounds open again as soon as one settles — this round is a preview and no RISER moves."
                     : otherwiseLive
-                      ? "House is preparing the next fairness chain. Live rounds open again as soon as it is committed — this round is a preview and no RISER moves."
+                      ? "Live rounds are shut because no fairness chain is committed yet — the keeper bot still needs funding and setting as keeper on the House desk, then it commits the chain by itself and tables go live. This round is a preview and no RISER moves."
                       : "Preview round — clearly a preview: no RISER moves. Live play opens when the house and the RISER token are live on TON, your wallet is connected, and your vault covers the stake."}
             </p>
             {pendingRound ? <PendingRoundBanner /> : null}
