@@ -82,7 +82,7 @@ export function Shell({ children }: { children: ReactNode }) {
             </span>
             {showHouse ? (
               <Link to="/house" className="head-house" aria-label="House page — owner desk">
-                ⌂ House{houseRead === "live" ? "" : " · Deploy"}
+                ⌂ House{houseRead === "not-deployed" ? " · Deploy" : ""}
               </Link>
             ) : null}
             {account ? (
@@ -116,7 +116,7 @@ export function Shell({ children }: { children: ReactNode }) {
                     {item.glyph}
                   </span>
                   {item.label}
-                  {item.hint && houseRead !== "live" ? <span className="tab-hint">{item.hint}</span> : null}
+                  {item.hint && houseRead === "not-deployed" ? <span className="tab-hint">{item.hint}</span> : null}
                 </Link>
               );
             })}
@@ -187,7 +187,7 @@ export function Shell({ children }: { children: ReactNode }) {
                 {item.glyph}
               </span>
               {item.label}
-              {item.hint && houseRead !== "live" ? <span className="bottom-hint">{item.hint}</span> : null}
+              {item.hint && houseRead === "not-deployed" ? <span className="bottom-hint">{item.hint}</span> : null}
             </Link>
           );
         })}

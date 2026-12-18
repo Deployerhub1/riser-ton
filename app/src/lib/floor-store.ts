@@ -1,6 +1,6 @@
 import { create } from "zustand";
-import { Address, beginCell, type Cell, type TupleItem } from "@ton/core";
-import { TonClient } from "@ton/ton";
+import { Address, beginCell, type Cell } from "@ton/core";
+import { readAccount, runGetter, stackAddresses, stackInts, type StackValue } from "@/lib/reads";
 import type { useTonConnectUI } from "@tonconnect/ui-react";
 import {
   encodeChoice,
@@ -13,7 +13,6 @@ import {
   parseAddress,
   picksMask,
   RISER_DECIMALS,
-  TONCENTER_ENDPOINT,
 } from "@/lib/chain";
 import type { TableId } from "@/data/tables";
 import { applyChainPayout, showFromBeta, type Show } from "@/lib/play";
@@ -74,8 +73,6 @@ type FloorState = {
   syncWallet: (rawAddress: string | null) => void;
 };
 
-const client = new TonClient({ endpoint: TONCENTER_ENDPOINT });
-
 let tonConnectUI: TonConnectUI | null = null;
 
 /** The app shell registers the TonConnect instance here once it mounts. */
@@ -118,60 +115,10 @@ function failText(error: unknown) {
 /* Reading the house                                                   */
 /* ------------------------------------------------------------------ */
 
-type TupleReaderLike = { items?: TupleItem[] };
-
-function tupleItems(stack: unknown): TupleItem[] {
-  const items = (stack as TupleReaderLike)?.items;
-  return Array.isArray(items) ? items : [];
-}
-
-function intItems(items: TupleItem[]): bigint[] {
-  const out: bigint[] = [];
-  for (const item of items) {
-    if (item.type === "int") out.push(item.value);
-    else if (item.type === "tuple") out.push(...intItems(item.items));
-  }
-  return out;
-}
-
-function addressItems(items: TupleItem[]): (Address | null)[] {
-  const out: (Address | null)[] = [];
-  for (const item of items) {
-    if (item.type === "null") out.push(null);
-    else if (item.type === "slice" || item.type === "builder") {
-      try {
-        out.push(item.cell.beginParse().loadAddress());
-      } catch {
-        out.push(null);
-      }
-    } else if (item.type === "tuple") out.push(...addressItems(item.items));
-  }
-  return out;
-}
-
-async function runGetter(
-  address: Address,
-  method: string,
-  args: TupleItem[] = [],
-): Promise<TupleItem[]> {
-  const result = await client.runMethod(address, method, args);
-  return tupleItems(result.stack);
-}
-
-async function readInt(address: Address, method: string, args: TupleItem[] = []) {
-  const ints = intItems(await runGetter(address, method, args));
+async function readInt(address: Address, method: string, args: (Address | bigint)[] = []) {
+  const ints = stackInts(await runGetter(address, method, args));
   if (!ints.length) throw new Error(`The house did not answer ${method}.`);
   return ints[0];
-}
-
-async function readAddress(address: Address, method: string) {
-  const addresses = addressItems(await runGetter(address, method));
-  if (!addresses.length) throw new Error(`The house did not answer ${method}.`);
-  return addresses[0];
-}
-
-function addressArg(address: Address): TupleItem {
-  return { type: "slice", cell: beginCell().storeAddress(address).endCell() };
 }
 
 /** The jetton wallet that belongs to an owner, asked from the token master. */
@@ -179,8 +126,7 @@ export async function jettonWalletOf(tokenMaster: string, owner: string): Promis
   const master = parseAddress(tokenMaster);
   const ownerAddress = parseAddress(owner);
   if (!master || !ownerAddress) return null;
-  const items = await runGetter(master, "get_wallet_address", [addressArg(ownerAddress)]);
-  const wallet = addressItems(items)[0];
+  const wallet = stackAddresses(await runGetter(master, "get_wallet_address", [ownerAddress]))[0];
   return wallet ? friendlyAddress(wallet) : null;
 }
 
@@ -199,9 +145,25 @@ export async function readLast(account: string): Promise<LastRound | null> {
   const house = houseAddress();
   const player = parseAddress(account);
   if (!house || !player) return null;
-  const ints = intItems(await runGetter(house, "lastOf", [addressArg(player)]));
+  const ints = stackInts(await runGetter(house, "lastOf", [player]));
   if (ints.length < 8 || ints[0] === 0n) return null;
   return { queryId: ints[1], beta: ints[2], payout: ints[6] };
+}
+
+/** Sequential cursor over a getter stack, for mixed int/address answers. */
+function cursor(stack: StackValue[]) {
+  let index = 0;
+  return {
+    address(): Address | null {
+      const value = stack[index++];
+      return value?.kind === "address" ? value.value : null;
+    },
+    int(): bigint {
+      const value = stack[index++];
+      if (value?.kind !== "int") throw new Error("The house answered in a shape we do not know.");
+      return value.value;
+    },
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -311,29 +273,32 @@ export const useFloor = create<FloorState>((set, get) => ({
   refresh: async () => {
     const house = houseAddress();
     const account = get().account;
+    // Keep showing the last good read while re-reading; only a first
+    // read with nothing on screen says "reading".
+    if (get().houseRead !== "live") set({ houseRead: house ? "reading" : "not-deployed" });
+
+    const cleared: Partial<FloorState> = {
+      bank: null,
+      reserved: null,
+      houseTon: null,
+      burned: null,
+      nonce: null,
+      stakerPot: null,
+      buyback: null,
+      dead: null,
+      token: null,
+      owner: null,
+      houseJettonWallet: null,
+      vault: null,
+      vaultRaw: null,
+      walletRiser: null,
+    };
 
     if (!house) {
-      const next: Partial<FloorState> = {
-        houseRead: "not-deployed",
-        bank: null,
-        reserved: null,
-        houseTon: null,
-        burned: null,
-        nonce: null,
-        stakerPot: null,
-        buyback: null,
-        dead: null,
-        token: null,
-        owner: null,
-        houseJettonWallet: null,
-        vault: null,
-        vaultRaw: null,
-        walletRiser: null,
-      };
+      const next: Partial<FloorState> = { ...cleared, houseRead: "not-deployed" };
       if (account) {
         try {
-          const balance = await client.getBalance(Address.parse(account));
-          next.ton = formatUnits(balance);
+          next.ton = formatUnits((await readAccount(Address.parse(account))).balance);
         } catch {
           next.ton = null;
         }
@@ -343,60 +308,62 @@ export const useFloor = create<FloorState>((set, get) => ({
     }
 
     try {
-      const [bank, reserved, burned, nonce, stakerPot, buyback, dead, token, owner] = await Promise.all([
-        readInt(house, "bank"),
-        readInt(house, "reserved"),
-        readInt(house, "burned"),
-        readInt(house, "nonce"),
-        readInt(house, "stakerPot"),
-        readInt(house, "buybackBalance"),
-        readAddress(house, "deadWallet"),
-        readAddress(house, "token"),
-        readAddress(house, "owner"),
-      ]);
+      // Account state first: "not deployed" is only said when the house
+      // account really is uninitialized/nonexist. A deployed house whose
+      // reads fail is "unread", never "not deployed".
+      const houseAccount = await readAccount(house);
+      if (houseAccount.state === "uninitialized" || houseAccount.state === "nonexist") {
+        const next: Partial<FloorState> = { ...cleared, houseRead: "not-deployed" };
+        if (account) {
+          try {
+            next.ton = formatUnits((await readAccount(Address.parse(account))).balance);
+          } catch {
+            next.ton = null;
+          }
+        }
+        set(next);
+        return;
+      }
+
+      // One getter for the whole desk — no nine-call burst to rate-limit.
+      // houseData: (owner, fortuna, tokenSet, token, walletSet,
+      // houseJettonWallet, deadSet, dead, bank, burned, nonce,
+      // stakerPot, buybackBalance, reserved)
+      const read = cursor(await runGetter(house, "houseData"));
+      const owner = read.address();
+      const fortuna = read.address();
+      const tokenSet = read.int() !== 0n;
+      const token = read.address();
+      const walletSet = read.int() !== 0n;
+      const houseJettonWallet = read.address();
+      const deadSet = read.int() !== 0n;
+      const dead = read.address();
       const next: Partial<FloorState> = {
-        bank: formatUnits(bank),
-        reserved: formatUnits(reserved),
-        burned: formatUnits(burned),
-        nonce: nonce.toString(),
-        stakerPot: formatUnits(stakerPot),
-        buyback: formatUnits(buyback),
-        dead: dead ? friendlyAddress(dead) : null,
-        token: token ? friendlyAddress(token) : null,
         owner: owner ? friendlyAddress(owner) : null,
+        fortuna: fortuna ? friendlyAddress(fortuna) : FORTUNA_ADDRESS,
+        token: tokenSet && token ? friendlyAddress(token) : null,
+        houseJettonWallet:
+          walletSet && houseJettonWallet ? friendlyAddress(houseJettonWallet) : null,
+        dead: deadSet && dead ? friendlyAddress(dead) : null,
+        bank: formatUnits(read.int()),
+        burned: formatUnits(read.int()),
+        nonce: read.int().toString(),
+        stakerPot: formatUnits(read.int()),
+        buyback: formatUnits(read.int()),
+        reserved: formatUnits(read.int()),
+        houseTon: formatUnits(houseAccount.balance),
         houseRead: "live",
       };
-      // These two are shown when the house answers them. Fortuna falls
-      // back to the known deployment for this network, never to a guess
-      // about balances.
-      try {
-        const fortuna = await readAddress(house, "fortuna");
-        next.fortuna = fortuna ? friendlyAddress(fortuna) : FORTUNA_ADDRESS;
-      } catch {
-        next.fortuna = FORTUNA_ADDRESS;
-      }
-      try {
-        const wallet = await readAddress(house, "houseJettonWallet");
-        next.houseJettonWallet = wallet ? friendlyAddress(wallet) : null;
-      } catch {
-        next.houseJettonWallet = null;
-      }
-
-      try {
-        next.houseTon = formatUnits(await client.getBalance(house));
-      } catch {
-        next.houseTon = null;
-      }
 
       if (account) {
+        // Sequential, small reads — each already retries/falls back.
         try {
-          const balance = await client.getBalance(Address.parse(account));
-          next.ton = formatUnits(balance);
+          next.ton = formatUnits((await readAccount(Address.parse(account))).balance);
         } catch {
           next.ton = null;
         }
         try {
-          const vault = await readInt(house, "vaultOf", [addressArg(Address.parse(account))]);
+          const vault = await readInt(house, "vaultOf", [Address.parse(account)]);
           next.vault = formatUnits(vault);
           next.vaultRaw = vault.toString();
         } catch {
@@ -416,22 +383,10 @@ export const useFloor = create<FloorState>((set, get) => ({
       }
       set(next);
     } catch {
-      set({
-        houseRead: "unread",
-        bank: null,
-        reserved: null,
-        houseTon: null,
-        burned: null,
-        nonce: null,
-        stakerPot: null,
-        buyback: null,
-        dead: null,
-        token: null,
-        owner: null,
-        houseJettonWallet: null,
-        vault: null,
-        vaultRaw: null,
-      });
+      // Deployed-or-unknown, but reading failed. Say so honestly and
+      // keep the last good figures if we have them.
+      if (get().houseRead === "live" && get().bank != null) return;
+      set({ ...cleared, houseRead: "unread" });
     }
   },
 

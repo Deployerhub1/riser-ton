@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTonConnectUI, useTonWallet } from "@tonconnect/ui-react";
 import { Address, beginCell } from "@ton/core";
-import { TonClient } from "@ton/ton";
 import { Field, Figure, Ghost, Panel, Pill } from "@/components/ui";
 import {
   explorerAddressUrl,
@@ -9,10 +8,11 @@ import {
   NETWORK,
   OWNER_ADDRESS,
   sameAddress,
-  TONCENTER_ENDPOINT,
 } from "@/lib/chain";
 import { houseDeployFor } from "@/lib/deploy-house";
 import { formatUnits, jettonWalletOf, parseUnits, useFloor } from "@/lib/floor-store";
+import { readAccount } from "@/lib/reads";
+import { testJettonDeployFor } from "@/lib/test-jetton";
 import { shortAddr } from "@/lib/utils";
 
 /**
@@ -47,9 +47,7 @@ function DeployPanel() {
     let cancelled = false;
     setHouseState("unknown");
     if (!deploy) return;
-    const client = new TonClient({ endpoint: TONCENTER_ENDPOINT });
-    client
-      .getContractState(Address.parse(deploy.address))
+    readAccount(Address.parse(deploy.address))
       .then((state) => {
         if (!cancelled) setHouseState(state.state === "active" ? "live" : "empty");
       })
@@ -65,9 +63,7 @@ function DeployPanel() {
     let cancelled = false;
     setWalletActive(null);
     if (!account) return;
-    const client = new TonClient({ endpoint: TONCENTER_ENDPOINT });
-    client
-      .getContractState(Address.parse(account))
+    readAccount(Address.parse(account))
       .then((state) => {
         if (!cancelled) setWalletActive(state.state === "active");
       })
@@ -261,6 +257,119 @@ function DeployPanel() {
   );
 }
 
+
+/**
+ * Testnet-only rehearsal token. The real RISER comes from a launchpad
+ * later; this creates a throwaway standard jetton (name/symbol RISER,
+ * 9 decimals, 10,000,000 minted to the owner) so deposit, fund, play
+ * and withdraw can be rehearsed end to end before mainnet.
+ */
+function TestJettonPanel() {
+  const account = useFloor((s) => s.account);
+  const setToken = useFloor((s) => s.setToken);
+  const [tonConnectUI] = useTonConnectUI();
+  const wallet = useTonWallet();
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState<"create" | "mint" | null>(null);
+  const [jettonLive, setJettonLive] = useState<boolean | null>(null);
+  const deploy = useMemo(() => (account ? testJettonDeployFor(account) : null), [account]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setJettonLive(null);
+    if (!deploy) return;
+    readAccount(Address.parse(deploy.address))
+      .then((state) => {
+        if (!cancelled) setJettonLive(state.state === "active");
+      })
+      .catch(() => {
+        if (!cancelled) setJettonLive(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [deploy]);
+
+  if (!deploy || !account) return null;
+
+  async function send(kind: "create" | "mint") {
+    if (!deploy || busy) return;
+    setBusy(kind);
+    setNote(
+      kind === "create"
+        ? "Asking your wallet to create the test RISER jetton. Check the address there, then approve — 0.1 testnet TON."
+        : "Asking your wallet to mint 10,000,000 test RISER to you. Approve it in your wallet — 0.1 testnet TON.",
+    );
+    try {
+      await tonConnectUI.sendTransaction({
+        validUntil: Math.floor(Date.now() / 1000) + 300,
+        network: "-3",
+        from: wallet?.account.address,
+        messages: [
+          kind === "create"
+            ? {
+                address: deploy.address,
+                amount: "100000000",
+                stateInit: deploy.stateInit,
+                payload: beginCell().endCell().toBoc().toString("base64"),
+              }
+            : { address: deploy.address, amount: "100000000", payload: deploy.mintPayload },
+        ],
+      });
+      setNote(
+        kind === "create"
+          ? "Create sent. Give it a few seconds, then tap Mint below."
+          : "Mint sent. Give it a few seconds, then set it as the house token below.",
+      );
+      if (kind === "create") window.setTimeout(() => setJettonLive(true), 6000);
+    } catch {
+      setNote("The wallet did not approve it, so nothing was sent and no TON moved.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <Panel>
+      <p className="eyebrow">Testnet rehearsal</p>
+      <h2 className="panel-title">Create test RISER</h2>
+      <p className="mt-2 text-xs text-muted">
+        This is a throwaway test token for rehearsing the house on testnet — it is{" "}
+        <b>not</b> the launchpad RISER, and it never touches mainnet. Standard jetton, name and
+        symbol RISER, 9 decimals, you are its admin, and 10,000,000 are minted to your wallet.
+        Two wallet approvals: create (0.1 testnet TON), then mint (0.1 testnet TON).
+      </p>
+      <p className="mt-3 text-xs text-muted">
+        Test RISER will live at{" "}
+        <a className="text-lime" href={explorerAddressUrl(deploy.address)} target="_blank" rel="noreferrer">
+          {deploy.address}
+        </a>
+        {jettonLive === true
+          ? " — already created, so go straight to Mint (or set it as the house token if you already minted)."
+          : jettonLive === false
+            ? " — not created yet."
+            : "."}
+      </p>
+      <div className="mt-4 flex flex-col gap-3 sm:flex-row">
+        <Pill disabled={busy != null || jettonLive === true} onClick={() => void send("create")}>
+          {busy === "create" ? "Waiting for wallet…" : "1. Create test RISER"}
+        </Pill>
+        <Pill disabled={busy != null || jettonLive === false} onClick={() => void send("mint")}>
+          {busy === "mint" ? "Waiting for wallet…" : "2. Mint 10,000,000 to me"}
+        </Pill>
+        <Pill disabled={jettonLive === false} onClick={() => void setToken(deploy.address)}>
+          3. Set as house token
+        </Pill>
+      </div>
+      <p className="mt-3 text-xs text-muted">
+        After step 3, use “Read it from the token” in the house jetton wallet panel below, set
+        that once, then fund the bank and deposit to your vault.
+      </p>
+      {note ? <p className="mt-3 text-xs text-muted">{note}</p> : null}
+    </Panel>
+  );
+}
+
 /**
  * The House feature is the dev's alone; the rest of the site stays normal
  * for everyone. A non-owner (or disconnected) visit to /house simply lands
@@ -296,6 +405,7 @@ export function HousePage() {
   const fundBank = useFloor((s) => s.fundBank);
   const withdrawBank = useFloor((s) => s.withdrawBank);
   const withdrawHouseTon = useFloor((s) => s.withdrawHouseTon);
+  const refresh = useFloor((s) => s.refresh);
   const [tokenInput, setTokenInput] = useState("");
   const [deadInput, setDeadInput] = useState("");
   const [walletInput, setWalletInput] = useState("");
@@ -341,7 +451,38 @@ export function HousePage() {
   }
 
   if (OWNER_ADDRESS && !isOwnerWallet) return <RedirectToFloor />;
-  if (houseRead === "not-deployed" || houseRead === "unread") {
+  if (houseRead === "unread") {
+    return (
+      <div className="grid gap-6">
+        <section className="masthead">
+          <div className="masthead-row">
+            <h1 className="mega-title">
+              The <span className="mega-gold">House</span>
+            </h1>
+            <p className="masthead-note">Reading failed</p>
+          </div>
+          <div className="status-chips" aria-label="House status">
+            <span className="status-chip gold">
+              <span className="dot" aria-hidden="true" />
+              House is deployed — reading it failed
+            </span>
+            <span className="status-chip">TON {NETWORK}</span>
+          </div>
+          <p className="lede masthead-lede">
+            The house contract is live at {shortAddr(HOUSE_ADDRESS)}, but the network reader did
+            not answer just now, so the desk cannot open yet. This is a reading problem, not a
+            missing house — do not deploy again. Tap retry in a few seconds.
+          </p>
+          <div className="mt-4">
+            <Pill className="big-cta" onClick={() => void refresh()}>
+              Retry reading the house
+            </Pill>
+          </div>
+        </section>
+      </div>
+    );
+  }
+  if (houseRead === "not-deployed") {
     return (
       <div className="grid gap-6">
         <section className="masthead">
@@ -413,6 +554,8 @@ export function HousePage() {
           </p>
         ) : null}
       </Panel>
+
+      {NETWORK === "testnet" && !tokenSet ? <TestJettonPanel /> : null}
 
       <Panel>
         <h2 className="panel-title">RISER address</h2>

@@ -115,7 +115,7 @@ export function Floor() {
         ? "House not deployed yet"
         : houseRead === "reading"
           ? "Reading the house"
-          : "House unread";
+          : "House deployed · reading failed";
 
   return (
     <div className="grid gap-8">
@@ -157,6 +157,12 @@ export function Floor() {
                 </>
               ) : null}
               .
+            </>
+          ) : houseRead === "unread" ? (
+            <>
+              {" "}
+              The house is deployed, but reading it failed just now, so rounds stay previews
+              until it answers. Refresh in a few seconds.
             </>
           ) : null}
         </p>
