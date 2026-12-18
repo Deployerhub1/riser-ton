@@ -19,7 +19,7 @@ export const HOUSE_ADDRESS: string = (import.meta.env.VITE_HOUSE_ADDRESS ?? "").
 export const OWNER_ADDRESS: string = (import.meta.env.VITE_OWNER_ADDRESS ?? "").trim();
 
 /**
- * Hash-chain fairness (contract v4). The house commits to a chain of
+ * Hash-chain fairness (contract v5). The house commits to a chain of
  * secrets up front; each round the keeper reveals the next secret and
  * the player's own seed mixes in. A round the house does not reveal
  * within this window can be settled by anyone for the maximum payout.
@@ -43,7 +43,7 @@ export const EXPLORER =
 
 export const RISER_DECIMALS = 9;
 
-/** House message opcodes (contract v4). Shared exactly with the house contract. */
+/** House message opcodes (contract v5). Shared exactly with the house contract. */
 export const OPCODES = {
   SetToken: 0x52495301,
   SetHouseJettonWallet: 0x52495302,
@@ -59,19 +59,20 @@ export const OPCODES = {
   /** Set the keeper wallet that reveals each round. Owner only. */
   SetKeeper: 0x5249530c,
   FlushDead: 0x5249530d,
-  // v4 interactive sessions: {game:uint8, stake:coins, playerSeed:uint256}
+  // Interactive sessions: {game:uint8, stake:coins, playerSeed:uint256, arg:uint16}
+  // arg carries the mines count for a mines session (3/5/10/15/20/24), else 0.
   StartSession: 0x5249530e,
   // {action:uint8, arg:uint16, playerSeed:uint256} — fresh seed every action
   SessionAction: 0x5249530f,
   // {player:address} — anyone, after the 1-hour player deadline
   CloseAbandoned: 0x52495310,
-  // v4 locks / pilgrimage / staking (amounts come out of the vault)
+  // Locks / pilgrimage / staking (amounts come out of the vault)
   Lock: 0x52495311, //            {amount:coins, days:uint16} days 7/30/90
   Pilgrimage: 0x52495312, //      {amount:coins, days:uint16} at least 1,000,000 RISER
   Unlock: 0x52495313, //          {lockId:uint64} after maturity only
   ClaimStakerRewards: 0x52495314, // {} claimable rewards -> vault
   DistributeStakerPot: 0x52495315, // {} anyone; fold undistributed share in
-  // v4 Chapel
+  // Chapel
   Tithe: 0x52495316, //           {paidScrolls:uint64} at least 5, 0.01 RISER each
   LotteryEnter: 0x52495317, //    {scrolls:uint64, mode:uint8} 0 pay 1 burn 2 faith 3 tithe
   CloseLottery: 0x52495318, //    {} owner or keeper; queues the draw reveal
@@ -93,13 +94,19 @@ export const ACTION = {
   Double: 3,
   Split: 4,
   Pick: 5, // mines, arg = tile 0..24
-  Cashout: 6, // mines, needs at least 1 safe pick
+  Cashout: 6, // mines (at least 1 safe pick) or hi-lo streak (at least 1 hit)
   Fold: 7,
   Call: 8,
   Check: 9,
+  Higher: 10, // hi-lo streak: next card higher than the last
+  Lower: 11, // hi-lo streak: next card lower than the last
 } as const;
 
-/** Game ids: 0-6 are single-shot Play rounds, 7-11 interactive sessions. */
+/**
+ * Game ids: 0-6 are single-shot Play rounds, 6-11 interactive sessions.
+ * Hi-Lo is game 6 both ways: Play is the one blind call, StartSession
+ * is the streak (contract v5 — there is no game 12).
+ */
 export const GAME_IDS: Record<TableId, number> = {
   dice: 0,
   roulette: 1,
@@ -115,10 +122,18 @@ export const GAME_IDS: Record<TableId, number> = {
   "two-seat": 11,
 };
 
-export const SESSION_TABLES: TableId[] = ["mines", "blackjack", "holdem", "heads-up", "two-seat"];
+/** Hi-Lo streak session game id — the same game 6 as the blind call. */
+export const HILO_STREAK_GAME = 6;
+
+/** Session game id for a table started as an interactive session. */
+export function sessionGameId(table: TableId): number {
+  return GAME_IDS[table];
+}
+
+export const SESSION_TABLES: TableId[] = ["mines", "blackjack", "holdem", "heads-up", "two-seat", "hilo"];
 export const SINGLE_TABLES: TableId[] = ["dice", "roulette", "slots", "plinko", "keno", "baccarat", "hilo"];
 /** Every table settles on TON once the house, token and chain are ready. */
-export const ON_CHAIN_TABLES: TableId[] = [...SINGLE_TABLES, ...SESSION_TABLES];
+export const ON_CHAIN_TABLES: TableId[] = [...new Set([...SINGLE_TABLES, ...SESSION_TABLES])];
 
 export function isOnChainTable(id: TableId) {
   return ON_CHAIN_TABLES.includes(id);
@@ -136,7 +151,8 @@ export function tableForGame(game: number): TableId | null {
  * Choice encoding sent in the Play message:
  * - Dice: under 0, over 1, seven 2, exact sum s (2 to 12) is 1 + s, so 3 to 13.
  * - Roulette: straight number n is n (0 to 36), red 37, black 38, even 39,
- *   odd 40, first dozen 41, second dozen 42, third dozen 43.
+ *   odd 40, first dozen 41, second dozen 42, third dozen 43, first column
+ *   44, second column 45, third column 46.
  * - Slots: 0.
  * - Plinko: low 0, medium 1, high 2.
  * - Keno: the number of picks (1 to 10). The picks themselves travel in the
@@ -167,6 +183,9 @@ export function encodeChoice(table: TableId, mark: string, picks: number[]): num
     if (mark === "1st dozen") return 41;
     if (mark === "2nd dozen") return 42;
     if (mark === "3rd dozen") return 43;
+    if (mark === "1st column") return 44;
+    if (mark === "2nd column") return 45;
+    if (mark === "3rd column") return 46;
     return null;
   }
   if (table === "slots") return 0;

@@ -1,5 +1,6 @@
-// Sandbox tests for CovenantHouse v4 additions: interactive sessions
-// (mines/blackjack/hold'em/heads-up/two-seat), locks, pilgrimage/faith,
+// Sandbox tests for CovenantHouse sessions (mines/blackjack/hold'em/
+// heads-up/two-seat + v5 hi-lo streak & variable mines), locks,
+// pilgrimage/faith,
 // staker-pot claims, tithe + holy lottery. Deterministic outcomes are
 // found by searching a fresh playerSeed whose step beta (computed with
 // the exact documented layout) produces the wanted cards/tiles, using
@@ -66,14 +67,14 @@ function dealerPlay(beta, counter, mask, dealer) {
   }
   return hand;
 }
-function bjPayout(stake, player, dealer, doubled) {
+function bjPayout(stake, player, dealer, doubled, winX100 = 188n) {
   const wager = doubled ? stake * 2n : stake;
   const you = bjTotal(player), house = bjTotal(dealer);
   const youNat = isNatural(player) && !doubled, houseNat = isNatural(dealer);
   if (you > 21) return 0n;
   if (youNat && houseNat) return wager;
-  if (youNat) return (stake * 5n) / 2n;
-  if (house > 21 || you > house) return wager * 2n;
+  if (youNat) return (stake * 250n) / 100n;
+  if (house > 21 || you > house) return (wager * winX100) / 100n;
   if (you === house) return wager;
   return 0n;
 }
@@ -115,11 +116,17 @@ function qualifies(seven) {
   for (const [r, n] of counts) if (n >= 2 && r >= 4) return true;
   return bestHand(seven) >= 2e10;
 }
-function mineMultX100(safe) {
-  // fair odds x 0.97 house edge, x100 round-half-up (22 safe -> 223100)
-  let m = 1;
-  for (let i = 0; i < safe; i++) m *= (25 - i) / (22 - i);
-  return Math.round(m * 97);
+function minesPayout(stake, safe, mineCount = 3) {
+  // exact rational floor(stake * 95 * C(25,safe) / (100 * C(25-m,safe))),
+  // capped at 1000x stake
+  if (safe === 0) return 0n;
+  let num = 1n, den = 1n;
+  for (let i = 0; i < safe; i++) {
+    num *= BigInt(25 - i);
+    den *= BigInt(25 - mineCount - i);
+  }
+  const payout = (stake * 95n * num) / (100n * den);
+  return payout > stake * 1000n ? stake * 1000n : payout;
 }
 
 // ---------- harness ----------
@@ -175,7 +182,8 @@ async function setup({ fundBank = 100_000_000n * TOK, deposit = 10_000_000n * TO
       board: unpack(s.readBigNumber()), flags: s.readNumber(),
       openedMask: s.readNumber(), safeCount: s.readNumber(),
       playerSeed: s.readBigNumber(), lastBeta: s.readBigNumber(),
-      lastReveal: s.readBigNumber(),
+      lastReveal: s.readBigNumber(), mineCount: s.readNumber(),
+      hiloMultScaled: s.readBigNumber(), hiloHits: s.readNumber(),
     };
   };
   ctx.lastOf = async (who) => {
@@ -213,10 +221,12 @@ async function setup({ fundBank = 100_000_000n * TOK, deposit = 10_000_000n * TO
     for (let seed = 1n; seed < limit; seed++) if (await want(seed)) return seed;
     throw new Error('no seed found');
   };
-  ctx.start = async (game, stake, seed, via = player, value = toNano('0.005')) => {
-    const res = await ctx.send(via, value, beginCell().storeUint(OP.StartSession, 32)
+  ctx.start = async (game, stake, seed, via = player, value = toNano('0.005'), arg = undefined) => {
+    const body = beginCell().storeUint(OP.StartSession, 32)
       .storeUint(game, 8).storeCoins(stake)
-      .storeUint(seed ?? (ctx.seed += 1n), 256).endCell());
+      .storeUint(seed ?? (ctx.seed += 1n), 256);
+    if (arg !== undefined) body.storeUint(arg, 16);
+    const res = await ctx.send(via, value, body.endCell());
     if (ctx.exitCode(res) === 0) ctx.nextSessionId += 1n;
     return res;
   };
@@ -317,8 +327,9 @@ test('mines: safe picks accumulate multiplier, cashout pays exact formula', asyn
   let sess = await c.sessionOf(c.player.address);
   assert.equal(sess.found, true);
   assert.equal(sess.phase, 1); // awaiting player, no deal reveal
-  assert.equal(sess.reservedAmt, stake * 2231n); // 22-safe auto-cashout, 0.97 edge
-  assert.equal(await c.num('reserved'), stake * 2231n);
+  assert.equal(sess.mineCount, 3); // absent arg defaults to 3
+  assert.equal(sess.reservedAmt, stake * 1000n); // 1,000x cap reserve
+  assert.equal(await c.num('reserved'), stake * 1000n);
   assert.equal(await c.num('activeSessionCount'), 1n);
   c.fails(await c.act(ACTION.Cashout), 127); // no safe pick yet
   for (let pick = 0; pick < 3; pick++) {
@@ -334,8 +345,7 @@ test('mines: safe picks accumulate multiplier, cashout pays exact formula', asyn
     assert.equal(sess.phase, 1);
   }
   c.fails(await c.act(ACTION.Pick, 0), 127); // tile already open
-  const mult = mineMultX100(3); // round(97 * 25/22*24/21*23/20) = 145 (1.45x)
-  const payout = (stake * BigInt(mult)) / 100n;
+  const payout = minesPayout(stake, 3, 3); // 0.95*C(25,3)/C(22,3) = 1.4188x
   c.ok(await c.act(ACTION.Cashout));
   assert.equal((await c.sessionOf(c.player.address)).found, false);
   assert.equal(await c.vaultOf(c.player.address), vault0 - stake + payout);
@@ -404,7 +414,7 @@ async function standFor(c, sess, wantDealer) {
   c.ok(await c.revealNext());
 }
 
-test('blackjack: natural pays 2.5x at deal; stand win 2x, lose 0, push stake back', async () => {
+test('blackjack: natural pays 2.5x at deal; stand win 1.88x, lose 0, push stake back', async () => {
   // natural
   let c = await setup();
   let vault0 = await c.vaultOf(c.player.address);
@@ -422,7 +432,7 @@ test('blackjack: natural pays 2.5x at deal; stand win 2x, lose 0, push stake bac
   vault0 = await c.vaultOf(c.player.address);
   sess = await startBlackjack(c, 100n * TOK, (p) => bjTotal(p) === 20);
   await standFor(c, sess, (d) => bjTotal(d) < 20 || bjTotal(d) > 21);
-  assert.equal(await c.vaultOf(c.player.address), vault0 + 100n * TOK);
+  assert.equal(await c.vaultOf(c.player.address), vault0 + 88n * TOK); // 1.88x win
 
   // stand lose with 16 vs dealer 17..21
   c = await setup();
@@ -440,7 +450,7 @@ test('blackjack: natural pays 2.5x at deal; stand win 2x, lose 0, push stake bac
   assert.equal(await c.vaultOf(c.player.address), vault0);
 });
 
-test('blackjack: hit to 21 settles vs dealer; bust loses; double hard 11 wins 4x stake', async () => {
+test('blackjack: hit to 21 settles vs dealer; bust loses; double hard 11 wins 3.76x stake', async () => {
   // hit bust
   let c = await setup();
   let vault0 = await c.vaultOf(c.player.address);
@@ -473,7 +483,7 @@ test('blackjack: hit to 21 settles vs dealer; bust loses; double hard 11 wins 4x
   c.ok(await c.act(ACTION.Double, 0, seed));
   assert.equal((await c.sessionOf(c.player.address)).wagered, 200n * TOK);
   c.ok(await c.revealNext());
-  assert.equal(await c.vaultOf(c.player.address), vault0 - 200n * TOK + 400n * TOK);
+  assert.equal(await c.vaultOf(c.player.address), vault0 - 200n * TOK + 376n * TOK); // 2 wagered * 1.88
   assert.equal(await c.num('reserved'), 0n);
 
   // double not allowed on 20
@@ -556,7 +566,7 @@ function holdemOutcome(sess, beta) {
   if (you === house) return 'push';
   return 'lose';
 }
-test('casino holdem: fold loses ante; call win 6x, no-qualify 4x, push 3x, lose 0', async () => {
+test('casino holdem: fold loses ante; call win 5.96x, no-qualify 3.96x, push 3x, lose 0', async () => {
   const ante = 100n * TOK;
   // fold
   let c = await setup();
@@ -567,7 +577,7 @@ test('casino holdem: fold loses ante; call win 6x, no-qualify 4x, push 3x, lose 
   assert.equal(await c.vaultOf(c.player.address), vault0 - ante);
   assert.equal(await c.num('reserved'), 0n);
 
-  for (const [want, payoutMult] of [['win', 6n], ['noqualify', 4n], ['push', 3n], ['lose', 0n]]) {
+  for (const [want, payoutX100] of [['win', 596n], ['noqualify', 396n], ['push', 300n], ['lose', 0n]]) {
     c = await setup();
     vault0 = await c.vaultOf(c.player.address);
     const sess = await startHoldem(c, ante);
@@ -578,14 +588,14 @@ test('casino holdem: fold loses ante; call win 6x, no-qualify 4x, push 3x, lose 
     c.ok(await c.act(ACTION.Call, 0, seed));
     assert.equal((await c.sessionOf(c.player.address)).wagered, ante * 3n);
     c.ok(await c.revealNext());
-    assert.equal((await c.lastOf(c.player.address)).payout, ante * payoutMult, want);
-    assert.equal(await c.vaultOf(c.player.address), vault0 - ante * 3n + ante * payoutMult, want);
+    assert.equal((await c.lastOf(c.player.address)).payout, (ante * payoutX100) / 100n, want);
+    assert.equal(await c.vaultOf(c.player.address), vault0 - ante * 3n + (ante * payoutX100) / 100n, want);
     assert.equal(await c.num('reserved'), 0n);
   }
 });
 
 // ---------- heads-up ----------
-test('heads-up: streets reveal in order, fold loses, showdown win 1.96x / push / lose', async () => {
+test('heads-up: streets reveal in order, fold loses, showdown win 1.90x / push / lose', async () => {
   const stake = 100n * TOK;
   // fold after flop
   let c = await setup();
@@ -596,7 +606,7 @@ test('heads-up: streets reveal in order, fold loses, showdown win 1.96x / push /
   assert.equal(sess.cardsA.length, 2);
   assert.equal(sess.board.length, 0);
   assert.equal(sess.dealer.length, 0); // seat hole hidden until showdown
-  assert.equal(sess.reservedAmt, (stake * 196n) / 100n);
+  assert.equal(sess.reservedAmt, (stake * 190n) / 100n);
   c.ok(await c.act(ACTION.Check));
   c.ok(await c.revealNext());
   sess = await c.sessionOf(c.player.address);
@@ -604,7 +614,7 @@ test('heads-up: streets reveal in order, fold loses, showdown win 1.96x / push /
   c.ok(await c.act(ACTION.Fold));
   assert.equal(await c.vaultOf(c.player.address), vault0 - stake);
 
-  for (const [want, payout] of [['win', (stake * 196n) / 100n], ['push', stake], ['lose', 0n]]) {
+  for (const [want, payout] of [['win', (stake * 190n) / 100n], ['push', stake], ['lose', 0n]]) {
     c = await setup();
     vault0 = await c.vaultOf(c.player.address);
     c.ok(await c.start(GAME.HeadsUp, stake));
@@ -640,7 +650,7 @@ test('two-seat: both seats wager, hit/stand per seat, win/push/lose vs dealer', 
       const beta = await c.stepBeta({ seed: s, sessionId, step: 1, game: GAME.TwoSeat, action: ACTION.Deal });
       const [cards] = drawN(beta, 0, 0n, 5);
       const a = cards.slice(0, 2), b = cards.slice(2, 4);
-      return bjTotal(a) === 20 && bjTotal(b) === 18; // dealer 19 pushes overall
+      return bjTotal(a) === 20 && bjTotal(b) === 20; // dealer 20 pushes both
     });
     c.ok(await c.start(GAME.TwoSeat, stake, seed));
     c.ok(await c.revealNext());
@@ -654,15 +664,15 @@ test('two-seat: both seats wager, hit/stand per seat, win/push/lose vs dealer', 
     const standSeed = await c.searchSeed(async (s) => {
       const beta = await c.stepBeta({ seed: s, sessionId: sess.id, step: sess.step + 1, game: GAME.TwoSeat, action: ACTION.Stand });
       const dealer = dealerPlay(beta, 0, sess.dealtMask, sess.dealer);
-      const payout = bjPayout(stake, sess.cardsA, dealer, false)
-        + bjPayout(stake, sess.cardsB, dealer, false);
+      const payout = bjPayout(stake, sess.cardsA, dealer, false, 193n)
+        + bjPayout(stake, sess.cardsB, dealer, false, 193n);
       return want === 'win' ? payout > stake * 2n
         : want === 'push' ? payout === stake * 2n : payout < stake * 2n;
     });
     const beta = await c.stepBeta({ seed: standSeed, sessionId: sess.id, step: sess.step + 1, game: GAME.TwoSeat, action: ACTION.Stand });
     const dealer = dealerPlay(beta, 0, sess.dealtMask, sess.dealer);
-    const expected = bjPayout(stake, sess.cardsA, dealer, false)
-      + bjPayout(stake, sess.cardsB, dealer, false);
+    const expected = bjPayout(stake, sess.cardsA, dealer, false, 193n)
+      + bjPayout(stake, sess.cardsB, dealer, false, 193n);
     c.ok(await c.act(ACTION.Stand, 0, standSeed));
     c.ok(await c.revealNext());
     assert.equal((await c.lastOf(c.player.address)).payout, expected, want);
@@ -749,19 +759,19 @@ test('player abandonment: blackjack forfeits after 3600s, mines pays accrued cas
   c2.blockchain.now = Number(sess2.deadline) + 1;
   c2.ok(await c2.send(c2.owner, toNano('0.01'), beginCell()
     .storeUint(OP.CloseAbandoned, 32).storeAddress(c2.player.address).endCell()));
-  const payout = (stake * BigInt(mineMultX100(1))) / 100n;
+  const payout = minesPayout(stake, 1, 3); // 0.95*25/22 = 1.0795x
   assert.equal(await c2.vaultOf(c2.player.address), vault02 - stake + payout);
   assert.equal(await c2.num('reserved'), 0n);
 });
 
 test('reserved invariant across concurrent single round + sessions; owner cannot touch reserved', async () => {
   const c = await setup({ fundBank: 1000n * TOK, deposit: 10000n * TOK });
-  // blackjack 100 (reserve 500), mines min stake 1 -> reserve 2231 too big; use holdem ante 1 reserve 105 by player2
+  // blackjack 100 (reserve 500), holdem ante 1 reserve 105 by player2, dice 10 reserve 22.8
   c.ok(await c.start(GAME.Blackjack, 100n * TOK));
   c.ok(await c.start(GAME.CasinoHoldem, 1n * TOK, undefined, c.player2));
   c.ok(await c.playSingle(GAME.Dice, 0, 10n * TOK, 777n));
   const reserved = await c.num('reserved');
-  assert.equal(reserved, 500n * TOK + 105n * TOK + 23n * TOK);
+  assert.equal(reserved, 500n * TOK + 105n * TOK + (228n * TOK) / 10n);
   const bank = await c.num('bank');
   assert.ok(bank >= reserved);
   // owner withdraw beyond bank-reserved fails, exactly bank-reserved works
@@ -775,6 +785,183 @@ test('reserved invariant across concurrent single round + sessions; owner cannot
   c.ok(await c.revealNext());
   c.ok(await c.revealNext());
   assert.ok((await c.num('bank')) >= (await c.num('reserved')));
+});
+
+
+// ---------- v5: variable mines + hi-lo streak ----------
+test('mines v5: variable mine count arg, reserves, invalid counts rejected', async () => {
+  const c = await setup();
+  const stake = 100n * TOK;
+  c.fails(await c.start(GAME.Mines, stake, undefined, c.player, toNano('0.005'), 4), 109);
+  c.fails(await c.start(GAME.Blackjack, stake, undefined, c.player, toNano('0.005'), 10), 109);
+  // 10 mines: reserve 1000x cap, first safe step pays 0.95*25/15
+  const vault0 = await c.vaultOf(c.player.address);
+  c.ok(await c.start(GAME.Mines, stake, undefined, c.player, toNano('0.005'), 10));
+  let sess = await c.sessionOf(c.player.address);
+  assert.equal(sess.mineCount, 10);
+  assert.equal(sess.reservedAmt, stake * 1000n);
+  const seed = await c.searchSeed(async (sd) => {
+    const beta = await c.stepBeta({ seed: sd, sessionId: sess.id, step: 1, game: GAME.Mines, action: ACTION.Pick, arg: 0 });
+    return rand(beta, 0, 25) >= 10;
+  });
+  c.ok(await c.act(ACTION.Pick, 0, seed));
+  c.ok(await c.revealNext());
+  c.ok(await c.act(ACTION.Cashout));
+  assert.equal((await c.lastOf(c.player.address)).payout, minesPayout(stake, 1, 10));
+  assert.equal(await c.vaultOf(c.player.address), vault0 - stake + minesPayout(stake, 1, 10));
+  // 24 mines: reserve is the only step's 23.75x; one safe pick auto-cashes
+  c.ok(await c.start(GAME.Mines, stake, undefined, c.player, toNano('0.005'), 24));
+  sess = await c.sessionOf(c.player.address);
+  assert.equal(sess.mineCount, 24);
+  assert.equal(sess.reservedAmt, (stake * 2375n) / 100n);
+  const seed24 = await c.searchSeed(async (sd) => {
+    const beta = await c.stepBeta({ seed: sd, sessionId: sess.id, step: sess.step + 1, game: GAME.Mines, action: ACTION.Pick, arg: 5 });
+    return rand(beta, 0, 25) >= 24;
+  });
+  c.ok(await c.act(ACTION.Pick, 5, seed24));
+  c.ok(await c.revealNext());
+  assert.equal((await c.sessionOf(c.player.address)).found, false);
+  assert.equal((await c.lastOf(c.player.address)).payout, (stake * 2375n) / 100n);
+  assert.equal(await c.num('reserved'), 0n);
+});
+
+test('mines v5: 3-mine full clear auto-cashes at the 1000x cap', async () => {
+  const c = await setup();
+  const stake = 10n * TOK;
+  const vault0 = await c.vaultOf(c.player.address);
+  c.ok(await c.start(GAME.Mines, stake)); // default 3 mines
+  for (let pick = 0; pick < 22; pick++) {
+    const sess = await c.sessionOf(c.player.address);
+    assert.equal(sess.found, true, `pick ${pick}`);
+    const seed = await c.searchSeed(async (sd) => {
+      const beta = await c.stepBeta({ seed: sd, sessionId: sess.id, step: sess.step + 1, game: GAME.Mines, action: ACTION.Pick, arg: pick });
+      return rand(beta, 0, 25 - sess.safeCount) >= 3;
+    });
+    c.ok(await c.act(ACTION.Pick, pick, seed));
+    c.ok(await c.revealNext());
+  }
+  assert.equal((await c.sessionOf(c.player.address)).found, false);
+  // uncapped formula would be 2185x; cap pays exactly 1000x
+  assert.equal((await c.lastOf(c.player.address)).payout, stake * 1000n);
+  assert.equal(await c.vaultOf(c.player.address), vault0 - stake + stake * 1000n);
+  assert.equal(await c.num('reserved'), 0n);
+});
+
+async function startHilo(c, stake, wantRank = null) {
+  const sessionId = c.nextSessionId;
+  let seed;
+  if (wantRank !== null) {
+    seed = await c.searchSeed(async (sd) => {
+      const beta = await c.stepBeta({ seed: sd, sessionId, step: 1, game: GAME.HiLo, action: ACTION.Deal });
+      const [card] = drawRemaining(beta, 0, 0n);
+      return card % 13 === wantRank;
+    });
+  }
+  c.ok(await c.start(GAME.HiLo, stake, seed));
+  c.ok(await c.revealNext());
+  return c.sessionOf(c.player.address);
+}
+// Search a seed whose next hi-lo draw satisfies want(card), act + reveal.
+async function hiloStep(c, sess, action, want) {
+  const seed = await c.searchSeed(async (sd) => {
+    const beta = await c.stepBeta({ seed: sd, sessionId: sess.id, step: sess.step + 1, game: GAME.HiLo, action });
+    const [card] = drawRemaining(beta, 0, sess.dealtMask);
+    return want(card);
+  });
+  c.ok(await c.act(action, 0, seed));
+  c.ok(await c.revealNext());
+  return c.sessionOf(c.player.address);
+}
+function hiloCounts(sess, action) {
+  const cur = sess.cardsA[0] % 13;
+  let remaining = 0, match = 0, winning = 0;
+  for (let card = 0; card < 52; card++) {
+    if ((sess.dealtMask >> BigInt(card)) & 1n) continue;
+    remaining++;
+    const r = card % 13;
+    if (r === cur) match++;
+    else if (action === ACTION.Higher ? r > cur : r < cur) winning++;
+  }
+  return { remaining, match, winning };
+}
+
+test('hi-lo streak: deal shows card, hit scales M by (remaining-match)/winning, cashout pays', async () => {
+  const c = await setup();
+  const stake = 100n * TOK;
+  const vault0 = await c.vaultOf(c.player.address);
+  let sess = await startHilo(c, stake);
+  assert.equal(sess.game, GAME.HiLo);
+  assert.equal(sess.phase, 1);
+  assert.equal(sess.cardsA.length, 1); // first card shown
+  assert.equal(sess.reservedAmt, stake * 20n); // 20x cap reserve
+  assert.equal(sess.hiloMultScaled, 950000000000000000n); // M0 = 0.95
+  assert.equal(sess.hiloHits, 0);
+  c.fails(await c.act(ACTION.Cashout), 127); // no hit yet
+  const rank = sess.cardsA[0] % 13;
+  const action = rank <= 6 ? ACTION.Higher : ACTION.Lower;
+  const { remaining, match, winning } = hiloCounts(sess, action);
+  const wantMult = (950000000000000000n * BigInt(remaining - match)) / BigInt(winning);
+  sess = await hiloStep(c, sess, action,
+    (card) => action === ACTION.Higher ? card % 13 > rank : card % 13 < rank);
+  assert.equal(sess.found, true);
+  assert.equal(sess.hiloHits, 1);
+  assert.equal(sess.hiloMultScaled, wantMult);
+  const payout = (stake * wantMult) / 1000000000000000000n;
+  c.ok(await c.act(ACTION.Cashout));
+  assert.equal((await c.sessionOf(c.player.address)).found, false);
+  assert.equal((await c.lastOf(c.player.address)).payout, payout);
+  assert.equal(await c.vaultOf(c.player.address), vault0 - stake + payout);
+  assert.equal(await c.num('reserved'), 0n);
+});
+
+test('hi-lo streak: match pushes and continues, miss loses stake', async () => {
+  const c = await setup();
+  const stake = 100n * TOK;
+  const vault0 = await c.vaultOf(c.player.address);
+  let sess = await startHilo(c, stake, 6); // first card rank 7 (index 6)
+  // call higher, draw a matching 7: M/hits unchanged, card consumed
+  sess = await hiloStep(c, sess, ACTION.Higher, (card) => card % 13 === 6);
+  assert.equal(sess.found, true);
+  assert.equal(sess.hiloHits, 0);
+  assert.equal(sess.hiloMultScaled, 950000000000000000n);
+  assert.equal(sess.cardsA[0] % 13, 6);
+  // call higher again, draw lower: miss, stake lost with split
+  sess = await hiloStep(c, sess, ACTION.Higher, (card) => card % 13 < 6);
+  assert.equal(sess.found, false);
+  assert.equal((await c.lastOf(c.player.address)).payout, 0n);
+  assert.equal(await c.vaultOf(c.player.address), vault0 - stake);
+  assert.equal(await c.num('stakerPot'), 10n * TOK);
+  assert.equal(await c.num('reserved'), 0n);
+});
+
+test('hi-lo streak: crossing 20x auto-cashes at exactly 20x; keeper timeout pays 20x reserve', async () => {
+  const c = await setup();
+  const stake = 100n * TOK;
+  const vault0 = await c.vaultOf(c.player.address);
+  // Q (rank 11) -> higher K: M = 0.95*48/4 = 11.4
+  let sess = await startHilo(c, stake, 11);
+  sess = await hiloStep(c, sess, ACTION.Higher, (card) => card % 13 === 12);
+  assert.equal(sess.hiloMultScaled, 11400000000000000000n);
+  // K -> lower Q: factor (50-3)/47 = 1, M unchanged
+  sess = await hiloStep(c, sess, ACTION.Lower, (card) => card % 13 === 11);
+  assert.equal(sess.hiloMultScaled, 11400000000000000000n);
+  assert.equal(sess.hiloHits, 2);
+  // Q -> higher K again: factor 47/3, M would be 178.6 -> auto-cash 20x
+  sess = await hiloStep(c, sess, ACTION.Higher, (card) => card % 13 === 12);
+  assert.equal(sess.found, false);
+  assert.equal((await c.lastOf(c.player.address)).payout, stake * 20n);
+  assert.equal(await c.vaultOf(c.player.address), vault0 - stake + stake * 20n);
+  assert.equal(await c.num('reserved'), 0n);
+
+  // keeper timeout on the deal step pays the 20x reserve, no split
+  const c2 = await setup();
+  const vault02 = await c2.vaultOf(c2.player.address);
+  c2.ok(await c2.start(GAME.HiLo, stake));
+  c2.blockchain.now += 601;
+  c2.ok(await c2.timeoutHead(c2.owner));
+  assert.equal(await c2.vaultOf(c2.player.address), vault02 - stake + stake * 20n);
+  assert.equal(await c2.num('stakerPot'), 0n);
+  assert.equal(await c2.num('reserved'), 0n);
 });
 
 // ---------- locks / pilgrimage / faith ----------

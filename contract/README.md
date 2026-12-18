@@ -1,4 +1,4 @@
-# CovenantHouse on TON (Riser / Covenant Floor) — v4
+# CovenantHouse on TON (Riser / Covenant Floor) — v5
 
 Tolk port of the RISE `CovenantHouse.sol` house: players hold a vault balance
 of the game token, stake from the vault against the house bank, and every
@@ -17,17 +17,26 @@ wrappers/init.mjs              initial storage cell builder
 scripts/compile.mjs            npm run compile -> build/CovenantHouse.compiled.json + code hash
 scripts/deploy.mjs             print-only deploy helper (never sends, never touches keys)
 tests/covenant-house.test.mjs  npm test — @ton/sandbox suite, mock keeper + mock jetton wallet
-tests/covenant-house-v4.test.mjs  v4 suite: sessions, locks, faith, claims, lottery
+tests/covenant-house-v4.test.mjs  sessions, locks, faith, claims, lottery
+tests/rtp-v5.test.mjs          v5 paytables vs spec export + exact RTP band
+scripts/rtp-v5.mjs             RTP math/assertions; exports V5 paytables
 ```
 
-**v4** (single deploy; v3 was never deployed) puts everything that was
-preview/localStorage theatre on-chain: interactive sessions (mines,
-blackjack, Casino Hold'em, heads-up Hold'em, two-seat blackjack), stake
-locks, pilgrimage + faith, staker-pot distribution, tithe and the holy
-lottery. The 7 single-shot tables, hash chain, vault/bank, loss split,
-token guardrails and 0.005 TON attach/refund rules are unchanged from v3.
-`wrappers/opcodes.ts` carries the full v4 interface spec (ops, actions,
-beta layouts, getter stack orders) — frontend and keeper MUST match it.
+**v5** is v4 (sessions, locks, pilgrimage + faith, staker-pot
+distribution, tithe, holy lottery, hash chain, vault/bank, loss split)
+with the **RTP retune** in `../RTP-v5-spec.md`: every bet/table prices
+at **94.5–95.5% RTP** (gross return per total wagered), computed and
+asserted by `scripts/rtp-v5.mjs` (`V5` export; `tests/rtp-v5.test.mjs`
+checks the contract + wrapper tables against it). Headlines: v4
+blackjack solo was player-edge (~100.2%) and now wins 1.88× per unit
+wagered; slots move to 20-stop weighted reels (94.93%, 60× jackpot);
+keno pays partial-hit tiers capped at 10,000× (reserve no longer
+absurd); roulette gains column bets; mines takes a variable mine
+count at a 0.95 exact-rational edge capped/reserved at 1,000×; hi-lo
+gains the streak session (edge taken once, match push-continue, 20×
+cap) alongside the single blind call. `wrappers/opcodes.ts` carries
+the full interface spec (ops, actions, beta layouts, getter stack
+orders, paytable constants) — frontend and keeper MUST match it.
 
 ## Hash-chain randomness
 
@@ -128,9 +137,9 @@ keeps ≥ 0.1 TON in the house.
 | `0x5249530B` | TimeoutSettle | anyone, after deadline | `{queryId:uint64}` pays max payout, link not consumed |
 | `0x5249530C` | SetKeeper | owner | `{keeper:address}` rejects house/token/house jetton wallet |
 | `0x5249530D` | FlushDead | owner | `{}` send accrued `deadPending` to the dead wallet now |
-| `0x5249530E` | StartSession | player, ≥0.005 TON | `{game:uint8, stake:coins, playerSeed:uint256}` games 7..11, one active session per player |
+| `0x5249530E` | StartSession | player, ≥0.005 TON | `{game:uint8, stake:coins, playerSeed:uint256, arg?:uint16}` games 6 (hi-lo streak), 7..11; `arg` = mines mine count 3/5/10/15/20/24 (absent/0 = 3), must be 0/absent otherwise; one active session per player |
 | `0x5249530F` | SessionAction | player, ≥0.005 TON | `{action:uint8, arg:uint16, playerSeed:uint256}` fresh seed every action |
-| `0x52495310` | CloseAbandoned | anyone, after 3600s player deadline | `{player:address}` mines pays cash-out, others forfeit |
+| `0x52495310` | CloseAbandoned | anyone, after 3600s player deadline | `{player:address}` mines / hi-lo streak (≥1 hit) pay accrued cash-out, others forfeit |
 | `0x52495311` | Lock | player | `{amount:coins, days:uint16}` from vault, days 7/30/90 |
 | `0x52495312` | Pilgrimage | player | `{amount:coins, days:uint16}` from vault, ≥1,000,000 RISER |
 | `0x52495313` | Unlock | lock owner, after maturity | `{lockId:uint64}` principal → vault; early unlock always reverts |
@@ -157,24 +166,43 @@ Withdraw deducts the vault and sends a TEP-74 transfer from the house jetton
 wallet (`responseDestination` = house, forward amount 1 nanoton to trigger
 the recipient notification, 0.02 TON attached from the house balance).
 
-## Games
+## Games (single-shot, Play)
 
 Stake range 1..500,000 tokens (raw units, 9 decimals assumed; keno max
-10,000). Multipliers mirror `Riser-original/src/lib/play.ts` + `tables.ts`
-**except** the three paytables the v4 audit found bank-draining — keno,
-baccarat banker and mines — which are fixed as documented under
-"Economics" below. `payout = stake * multX100 / 100` (floor), credited
-to the vault.
+10,000). Paytables are the v5 spec tables (94.5–95.5% RTP each);
+`payout = stake * multX100 / 100` (floor), credited to the vault.
+Max multiplier = reserve multiple = keeper-timeout liability.
 
-| game | name | choice encoding | pays |
-|---|---|---|---|
-| 0 | dice | 0 under 7, 1 over 7, 2 exact 7, exact sum s (2..12) ⇒ `1+s` (3..13) | 2.30× / 2.30× / 5.76× / `3456/ways` x100 |
-| 1 | roulette | straight n ⇒ n (0..36), 37 red, 38 black, 39 even, 40 odd, 41/42/43 dozens | 36× / 2× / 3× (zero loses outside) |
-| 2 | slots | 0 | triple 7 25×, BAR 10×, GEM/BELL 5×, other triple 2×, pair 1.5× |
-| 3 | plinko | 0 low, 1 medium, 2 high (8 steps) | tables from play.ts |
-| 4 | keno | choice = pick count 1..10, `picks` mask bit n for n in 1..40 | **full card only** (partial hits pay 0) at the per-pick multiplier in Economics; **no payout cap** — payout = reserved = stake × mult exactly (stake cap 10,000 stays) |
-| 5 | baccarat | 0 Player, 1 Banker, 2 Tie | 2× / **1.95×** / 9×; tie returns Player/Banker stake |
-| 6 | hilo | 0 Higher, 1 Lower | **one blind call** (first card not shown before the call; no streak/cash-out in the contract — frontend copy must match): hit 1.9×, rank match 1× push |
+| game | name | choice encoding | pays (gross) | max |
+|---|---|---|---|---|
+| 0 | dice | 0 under 7, 1 over 7, 2 exact 7, exact sum s (2..12) ⇒ `1+s` (3..13) | 2.28× / 2.28× / 5.70× / `34.2/ways` (3420/ways x100, integer) | 34.20× |
+| 1 | roulette | straight n ⇒ n (0..36), 37 red, 38 black, 39 even, 40 odd, 41/42/43 dozens, **44/45/46 columns** (44: 1,4,…,34; 45: 2,5,…,35; 46: 3,6,…,36) | 35× / 1.95× / 2.93× dozen+column (zero loses outside) | 35× |
+| 2 | slots | 0 | 20-stop weighted strip/reel, symbols `[STAR,CHY,BELL,GEM,BAR,SEVEN]` weights `[5,4,4,3,2,2]`, triples 4/6/8/10/15/60×, any exact pair 1.5× | 60× |
+| 3 | plinko | 0 low, 1 medium, 2 high (8 steps) | low `[5.37,2.02,1.06,.96,.48,.96,1.06,2.02,5.37]`, med `[20.17,3.36,1.68,.34,.25,.34,1.68,3.36,20.17]`, high `[27.81,3.84,1.44,.29,.19,.29,1.44,3.84,27.81]` | 27.81× |
+| 4 | keno | choice = pick count 1..10, `picks` mask bit n for n in 1..40 | **partial-hit tiers** (table below), top capped 10,000×; no absolute payout cap, bank-cover check protects the house | 10,000× |
+| 5 | baccarat | 0 Player, 1 Banker, 2 Tie | 1.91× / 1.86× / 10.10×; tie returns Player/Banker stake | 10.10× |
+| 6 | hilo (Play) | 0 Higher, 1 Lower | **one blind call**: hit 1.9×, rank match 1× push. Streak game = StartSession game 6 (below) | 1.90× |
+
+Keno partial-hit tiers (gross ×; below the lowest tier pays 0;
+reserve = top tier; RTP 94.82–95.19% per pick):
+
+| picks | tiers (hits: ×) | max |
+|---|---|---|
+| 1 | 1: 3.80 | 3.8× |
+| 2 | 1: 0.30, 2: 14.50 | 14.5× |
+| 3 | 2: 2.15, 3: 54 | 54× |
+| 4 | 2: 1.30, 3: 7.85, 4: 157 | 157× |
+| 5 | 3: 4.85, 4: 43.50, 5: 388 | 388× |
+| 6 | 3: 2.15, 4: 8.60, 5: 215, 6: 862 | 862× |
+| 7 | 3: 1.65, 4: 5.50, 5: 44, 6: 385, 7: 2,750 | 2,750× |
+| 8 | 4: 4.95, 5: 24.80, 6: 149, 7: 1,487, 8: 4,958 | 4,958× |
+| 9 | 5: 20, 6: 100, 7: 599, 8: 3,992, 9: 10,000 | 10,000× |
+| 10 | 5: 10.10, 6: 50.50, 7: 253, 8: 1,263, 9: 10,000, 10: 10,000 | 10,000× |
+
+Effective keno max stake =
+`min(10,000, (bank − reserved) / (maxMult − 1))` tokens — e.g. at
+1,000,000 available bank a 9/10-pick caps at 100 tokens. The UI should
+show that per-pick max instead of refusing at play time.
 
 At `Play` the stake moves vault → bank (escrow) and the bank must cover the
 sum of max payouts of **all** pending games (`reserved`), so concurrent
@@ -192,93 +220,46 @@ rand(counter, n) = (hash(cell(beta:uint256, counter:uint32)) >> 192) % n
 ```
 `hash` is the TON cell representation hash; counter starts at 0 and
 increments on **every** draw attempt, including rejection retries.
-Draw order: dice 2×n=6 (+1 each); roulette 1×n=37; slots 3×n=6
-(reels `[7,BAR,GEM,BELL,CHY,STAR]`); plinko 8×n=2 (1 = right, bucket =
-rights); keno rejection n=40 until 10 unique numbers (`value+1`);
-baccarat rejection n=52, deal P,B,P,B then third cards per standard rules;
-hilo 2 distinct n=52. Card index: `rank = card % 13` (0=A..12=K),
+Draw order: dice 2×n=6 (+1 each); roulette 1×n=37; slots 3×n=20
+(stop → symbol: 0–4 STAR, 5–8 CHY, 9–12 BELL, 13–15 GEM, 16–17 BAR,
+18–19 SEVEN); plinko 8×n=2 (1 = right, bucket = rights); keno
+rejection n=40 until 10 unique numbers (`value+1`); baccarat rejection
+n=52, deal P,B,P,B then third cards per standard rules; hilo single
+2 distinct n=52. Card index: `rank = card % 13` (0=A..12=K),
 `suit = card / 13`. `lastOf(player)` returns beta, reveal and playerSeed
-so anyone can recompute beta and the multiplier. (`lastOf` `multX100` is
-`uint64` — the keno 10-pick multiplier does not fit `uint32`.)
+so anyone can recompute beta and the multiplier.
 
-## Economics (paytable fixes from the v4 audit)
+## Economics (v5 RTP retune)
 
-The original paytables drained the bank in three places; all three are
-fixed in this build. RTP = expected gross return per unit staked.
+Target 94.5–95.5% RTP per bet/table, RTP = E[gross return] /
+E[total wagered] (extra wagers count: blackjack double/split, Casino
+Hold'em call, both two-seat seats). Full math, methods (exact
+enumeration where feasible, seeded Monte Carlo for blackjack /
+heads-up / Casino Hold'em) and per-game notes are in
+`../RTP-v5-spec.md`; `node scripts/rtp-v5.mjs` recomputes and asserts
+every row (~28 s), and `tests/rtp-v5.test.mjs` asserts the contract +
+wrapper paytables equal the spec `V5` export and every exact RTP is in
+band. Reserve multiple = max payout multiple = keeper-timeout
+liability, so caps (keno 10,000×, mines 1,000×, hi-lo streak 20×,
+slots 60×) bound timeout exposure. Notable v4 → v5 fixes: blackjack
+solo was player-edge (~100.20%) at win 2×/natural 2.5× — now win
+**1.88× per unit wagered** (doubled win 3.76× initial stake), natural
+kept at 2.5×, reserve still 5× (split naturals); two-seat win
+**1.93×**/seat; Casino Hold'em ante win **1.96×** (no-qualify 3.96×,
+qualify+win 5.96×, push 3×, royal 105× per ante; tuned per total
+wagered, ≈ −12.75% per ante); heads-up win **1.90×** (5% rake), tie 1×.
 
-### Keno — per-pick full-card multiplier (was flat 80×)
+## Interactive sessions (games 6–11)
 
-Pick n numbers (1..10) of 40, 10 drawn. **Only a full card pays; partial
-hits pay 0** (unchanged rule — there is no partial-hit paytable).
-P(full | n) = C(40−n, 10−n) / C(40, 10). Stake cap stays 10,000 tokens;
-there is **no payout cap**: `payout = reserved = stake × mult` exactly
-for the chosen pick count, and a keeper timeout pays that same max.
-The house is protected by the bank-cover check at `Play`
-(`bank + stake >= reserved + maxPay`) — a play whose full max payout
-the bank cannot cover is rejected, so high pick counts simply need a
-proportionally large bank (a 10-pick 1-token play reserves
-796,800,000 tokens; a 1-pick max-stake play reserves 38,000).
-
-| picks | multX100 | mult | P(full card) | RTP |
-|---|---|---|---|---|
-| 1 | 380 | 3.8× | 1/4 = 25% | **95.00%** |
-| 2 | 1,600 | 16× | 3/52 ≈ 5.7692% | **92.31%** |
-| 3 | 7,800 | 78× | 3/247 ≈ 1.2146% | **94.74%** |
-| 4 | 40,000 | 400× | 21/9,139 ≈ 0.2298% | **91.91%** |
-| 5 | 245,400 | 2,454× | 7/18,278 ≈ 0.03830% | **93.98%** |
-| 6 | 1,718,000 | 17,180× | 1/18,278 ≈ 0.005471% | **93.99%** |
-| 7 | 14,600,000 | 146,000× | 1/155,363 | **93.97%** |
-| 8 | 160,600,000 | 1,606,000× | 1/1,708,993 | **93.97%** |
-| 9 | 2,570,000,000 | 25,700,000× | 1/27,343,888 | **93.99%** |
-| 10 | 79,680,000,000 | 796,800,000× | 1/847,660,528 | **94.00%** |
-
-(The previous build's 10,000-token payout cap bound even a 1-pick
-max-stake win — 38,000 nominal paid 10,000 — and destroyed picks ≥ 6
-RTP, since it bound already at the 1-token minimum stake; its 5-pick
-2,000× also returned only 76.59%. The original flat 80× returned 2000%
-at 1 pick and 461.5% at 2 picks.)
-
-### Baccarat — banker pays 1.95× (was 2×)
-
-Player 2×, **Banker 1.95×** (standard 5% commission), Tie 9×;
-Player/Banker bets push on a tie. Exact single-deck probabilities
-(enumerated): P(Player) ≈ 44.676%, P(Banker) ≈ 45.962%, P(Tie) ≈ 9.362%.
-RTP: Player **98.71%**, Banker **98.99%** (was 101.29% at 2× — a drain),
-Tie **84.25%**. Reserved max: 200 / 195 / 900 ×100 by choice.
-
-### Mines — 0.97 edge (was exactly fair, 100% RTP)
-
-Cash-out multiplier after `safe` safe picks:
-
-```
-multX100(safe) = round-half-up(97 × Π_{i<safe} (25−i)/(22−i))
-```
-
-i.e. the fair-odds product × 0.97. RTP at any cash-out point is ~97%
-(96.80%..97.15% after ×100 rounding; e.g. 1 safe = 1.10×, 3 safe =
-1.45×, 10 safe = 4.90×). Clearing all 22 safe tiles auto-cashes at
-exactly **2231×** (multX100 223100, was 2300×), and the session reserve
-is **2231× stake** — the bank must cover that before a mines session
-starts, so large mines stakes need a proportionally large bank.
-
-### Hi-lo — contract unchanged, copy must match
-
-The contract game is **one blind call**: two distinct cards are drawn,
-the player calls Higher/Lower without seeing the first card, hit pays
-1.9×, rank match pushes. There is no streak ladder and no cash-out in
-the contract (RTP 95.29%). Frontend copy claiming "multiplies by 1.9,
-capped at 20×, cash out or lose" describes a game that does not exist
-on-chain and must be corrected frontend-side.
-
-## Interactive sessions (v4, games 7–11)
-
-`StartSession {game, stake, playerSeed}` (attach ≥0.005 TON) escrows the
-stake vault → bank and reserves the session's **max payout** in
-`reserved` (bank must cover `reserved` across single rounds + sessions).
-**One active session per player (global)** — a second start reverts
-(error 125). Each reveal-needing step queues **one entry in the same
-FIFO pending queue** as `Play` rounds (kind 1) and carries a **fresh
-`playerSeed`** from the player:
+`StartSession {game, stake, playerSeed, arg?}` (attach ≥0.005 TON)
+escrows the stake vault → bank and reserves the session's **max
+payout** in `reserved` (bank must cover `reserved` across single
+rounds + sessions). **One active session per player (global)** — a
+second start reverts (error 125). Each reveal-needing step queues
+**one entry in the same FIFO pending queue** as `Play` rounds (kind 1)
+and carries a **fresh `playerSeed`** from the player, so the keeper
+reveals session steps exactly like single rounds (FIFO, no keeper
+change needed for hi-lo/mines):
 
 ```
 session beta = hash(cell(reveal:uint256, playerSeed:uint256,
@@ -296,37 +277,43 @@ when each step resolves. Keeper: attach ≥0.02 TON to `Reveal` (poker
 showdown evaluation needs ~0.013 TON of gas; excess stays in the float).
 
 Actions (`SessionAction {action, arg, playerSeed}`): 1 hit, 2 stand,
-3 double, 4 split, 5 mines pick (`arg` = tile 0..24), 6 mines cashout,
-7 fold, 8 call, 9 check (heads-up continue, same as call).
+3 double, 4 split, 5 mines pick (`arg` = tile 0..24), 6 cashout
+(mines ≥1 safe / hi-lo streak ≥1 hit), 7 fold, 8 call, 9 check
+(heads-up continue, same as call), **10 hi-lo higher, 11 hi-lo lower**
+(`arg` ignored, send 0).
 
-| game | name | stake | escrow / reserve | rules (original economics) |
+| game | name | stake | escrow / reserve | rules (v5 economics) |
 |---|---|---|---|---|
-| 7 | mines | 1..500,000 | stake / 2231× | 25 tiles, 3 mines. Pick is a mine with probability 3/(25−safe). Cash-out ×100 = round-half-up(97·Π (25−i)/(22−i)) (fair odds × 0.97 edge); 22 safe auto-cashes 2231×. Starts awaiting player (no deal reveal) |
-| 8 | blackjack | 1..500,000 | stake / 5× | Deal P,P,dealer-up. Natural 2.5× (incl. split two-card 21, as original), win 2× wager, push wager, dealer stands all 17s, double hard 9/10/11 only (escrows 2nd stake), split a pair (escrows 2nd stake; split aces one card each then dealer) |
-| 9 | Casino Hold'em | ante 1..5,000 | ante / 105× ante | Hole + flop, fold loses ante, call escrows 2× ante then turn/river/dealer hole. Dealer qualifies with pair of 4s+ (or two-pair+): no-qualify pays 4× ante total, win 6×, royal 105×, push 3×, lose 0 |
-| 10 | heads-up Hold'em | 20..50,000 | stake / 1.96× | Player is host vs house seat. Hole, then call/check reveals flop, turn, river+seat hole. Fold loses stake; showdown win 1.96× (2% rake), push 1× |
-| 11 | two-seat blackjack | 1..500,000 per seat | 2× stake / 5× | Both seats are the player's, hit/stand per seat A then B (no double/split — original seats auto-played), each settled vs dealer at stake, naturals 2.5× |
+| 6 | hi-lo streak | 1..500,000 | stake / 20× | Deal shows first card (`cardsA`). Higher/lower draws one card without replacement: hit multiplies M by `(remaining−matchCards)/winningCards` (counted before the draw), rank match consumes the card with M/hits unchanged (push-continue), miss loses stake. M₀ = 0.95 (edge once, 95.00% RTP at any cash-out ≤ cap); cashout after ≥1 hit; reaching/crossing 20× auto-cashes at exactly 20×. `sessionOf` appends `hiloMultScaled` (M×1e18, uint128) + `hiloHits` |
+| 7 | mines | 1..500,000 | stake / 1,000× (23.75× at 24 mines) | 25 tiles, **mine count from StartSession trailing `arg`: 3/5/10/15/20/24** (absent/0 = 3; other games must send 0/absent, error 109). Pick is a mine with probability m/(25−safe). Cash-out = `floor(stake·95·C(25,safe)/(100·C(25−m,safe)))` raw units (0.95 edge, 95.00% any cash-out), capped 1,000×; last safe tile or reaching the cap auto-cashes. Starts awaiting player (no deal reveal). `sessionOf` appends `mineCount` |
+| 8 | blackjack | 1..500,000 | stake / 5× | Deal P,P,dealer-up. Natural 2.5× (incl. split two-card 21), **win 1.88× per unit wagered** (doubled win 3.76× initial stake), push returns wager, dealer stands all 17s, double hard 9/10/11 only (escrows 2nd stake), split a pair (escrows 2nd stake; split aces one card each then dealer) |
+| 9 | Casino Hold'em | ante 1..5,000 | ante / 105× ante | Hole + flop, fold loses ante, call escrows 2× ante then turn/river/dealer hole. Dealer qualifies with pair of 4s+ (or two-pair+): no-qualify pays **3.96×** ante total, win **5.96×**, royal 105×, push 3×, lose 0 |
+| 10 | heads-up Hold'em | 20..50,000 | stake / 1.90× | Player is host vs house seat. Hole, then call/check reveals flop, turn, river+seat hole. Fold loses stake; showdown win **1.90×** (5% rake), push 1× |
+| 11 | two-seat blackjack | 1..500,000 per seat | 2× stake / 5× per seat-stake | Both seats are the player's, hit/stand per seat A then B (no double/split), **win 1.93× per seat wager**, naturals 2.5×, each seat settled vs dealer |
 
 Timeouts, both sides:
 
 - **Keeper no-reveal (600s):** anyone `TimeoutSettle`s the queued step;
-  the player is paid the session's **reserved max payout**, no loss
-  split, attach refunded, chain link **not consumed** (same house-fault
-  rule as single rounds).
+  the player is paid the session's **reserved max payout** (hi-lo 20×,
+  mines 1,000×/23.75×, blackjack/two-seat 5×, hold'em 105× ante,
+  heads-up 1.90×), no loss split, attach refunded, chain link **not
+  consumed** (same house-fault rule as single rounds).
 - **Player abandonment (3600s action deadline):** anyone may
-  `CloseAbandoned {player}`; **mines pays its accrued cash-out value**,
-  every other game **forfeits the wagered amount** (loss split applies).
-  The player may still act after the deadline until someone closes.
+  `CloseAbandoned {player}`; **mines and hi-lo streak (≥1 hit) pay
+  their accrued cash-out value**, every other game **forfeits the
+  wagered amount** (loss split applies). The player may still act
+  after the deadline until someone closes.
 
 Session state is readable via `sessionOf(player)` (packed hands: count
 in bits 0..3, card i in 6 bits at `4+6i`; rank `card%13`, suit
 `card/13`; flags bit0 doubled, bit1 split, bit2 active hand B, bit3
-hold'em called). Note the one deliberate difference from the preview:
-the dealer hole card is drawn only when the player stands/doubles/
-busts (the stated table rule), so a dealer natural is not known — and
-does not stop play — before then.
+hold'em called; **v5 appends `mineCount`, `hiloMultScaled`,
+`hiloHits`** after `lastReveal`). Note the one deliberate difference
+from the preview: the dealer hole card is drawn only when the player
+stands/doubles/busts (the stated table rule), so a dealer natural is
+not known — and does not stop play — before then.
 
-## Locks, pilgrimage, faith, staker claims (v4)
+## Locks, pilgrimage, faith, staker claims
 
 `Lock {amount, days}` / `Pilgrimage {amount, days}` move principal
 vault → locked (`lockedTotal`); `Unlock {lockId}` returns it to the
@@ -353,7 +340,7 @@ stakers sits in `stakerUndistributed` until anyone calls
 reverts, error 134). Locking/unlocking settles accrued rewards first,
 so weight changes never steal or lose past share.
 
-## Chapel: tithe + holy lottery (v4)
+## Chapel: tithe + holy lottery
 
 One **scroll = 0.01 RISER**. `Tithe {paidScrolls ≥ 5}` pays from the
 vault into the lottery pot and credits tithe scrolls with the original
@@ -442,13 +429,15 @@ v4 appended fields (0..22 unchanged):
 26 stakerUndistributed:coins 30 lotteryTotalScrolls:uint64
 ```
 
-v4 getters: `sessionOf(addr)`, `activeSessionCount()`, `locksOf(addr)`,
+Session/lock/chapel getters: `sessionOf(addr)` (v5 appends
+`mineCount`, `hiloMultScaled`, `hiloHits`), `activeSessionCount()`, `locksOf(addr)`,
 `lockOf(id)`, `faithOf(addr)`, `scrollsOf(addr)`, `claimableOf(addr)`,
 `stakeOf(addr)`, `lockedTotal()`, `totalWeighted()`, `rewardPerWeight()`,
 `stakerUndistributed()`, `lotteryData()`, `lotteryEntry(id)`,
 `lotteryEntryOf(addr)` — exact stack orders in `wrappers/opcodes.ts`.
-`lastOf` also records session settlements (game 7..11, choice = final
-action, stake = total wagered, queryId 0 for fold/cashout/abandon).
+`lastOf` also records session settlements (game 6 hi-lo streak /
+7..11, choice = final action, stake = total wagered, queryId 0 for
+fold/cashout/abandon).
 
 ## Deploy (owner wallet required; nothing here sends transactions)
 
@@ -474,25 +463,31 @@ OWNER_ADDRESS=UQ... NETWORK=testnet node scripts/deploy.mjs   # prints address +
    reveal every entry promptly (attach ≥0.02 TON) — a missed 600s
    deadline pays max payout (sessions included).
 
-v4 code hash (with the Economics paytable fixes and the keno
-payout-cap removal)
-`C5A3A944FE786B06A6CD22ECA51115168DA12EE469DE7B6A8DA50AFD19324D08`;
-predicted v4 testnet house for owner = keeper
+v5 code hash (RTP retune; init data unchanged from v4 — owner =
+keeper initially)
+`A83A1BE8CC3B264B076D7C67F2DCB8ECF5D451EE7BD5EF977D1D0564F7E2A142`;
+predicted v5 testnet house for owner = keeper
 `0QCV3K0pACeXF2KtrPRxVJ21ZHG2-zrCHWr51WpFdOZI7jK3` is
-`0QCWoF5pHxSAxqIK0ciqD7IK1YJU1ZFicMq853RIJt_OgbIc`
-(bounceable `kQCWoF5pHxSAxqIK0ciqD7IK1YJU1ZFicMq853RIJt_Oge_Z`).
-Superseded builds — do not deploy: keno-payout-cap build hash
+`0QAQJAMFGdyNHjrHrvwrw5uRae9IrOR3gdnYn8duTeHFiKhQ`
+(bounceable `kQAQJAMFGdyNHjrHrvwrw5uRae9IrOR3gdnYn8duTeHFiPWV`).
+Superseded builds — do not deploy: v4 hash
+`C5A3A944FE786B06A6CD22ECA51115168DA12EE469DE7B6A8DA50AFD19324D08`,
+predicted house `0QCWoF5pHxSAxqIK0ciqD7IK1YJU1ZFicMq853RIJt_OgbIc`
+(paytables off-band: blackjack solo player-edge, slots 85%, keno
+reserve up to 796,800,000×); keno-payout-cap build hash
 `95D89DF0D66D3AAAC91EB3C97A3C057174D96FF8478D185CFACC8E73A8BAAA85`,
-predicted house `0QBEME47yWyoqBVX223BWzM18xT0tJRyRZlJYsytumv51L2y`
-(10,000-token payout cap destroyed picks ≥ 6 RTP; 5-pick only 76.59%);
+predicted house `0QBEME47yWyoqBVX223BWzM18xT0tJRyRZlJYsytumv51L2y`;
 pre-economics-fix build hash
 `9D81E6BEAC91ADFCB43AFDEA4A39F625BAEBEBB1534D7D27B14B4587600555D1`,
-predicted house `0QCbD1j3yk-TGiEEAr3rqr9VlCbw3K_8xqiKNuXVoO8CNkYh`
-(keno/baccarat/mines drain the bank).
+predicted house `0QCbD1j3yk-TGiEEAr3rqr9VlCbw3K_8xqiKNuXVoO8CNkYh`.
 The app embeds the code BOC in `app/src/lib/deploy-house.ts`
 (`HOUSE_CODE_BOC` / `HOUSE_CODE_HASH`) — re-embed `codeBoc64` from
-`build/CovenantHouse.compiled.json` and update `houseInitData` there to
-the v4 layout in `wrappers/init.mjs` before deploying from the app.
+`build/CovenantHouse.compiled.json` (init-data layout unchanged from
+v4, `wrappers/init.mjs`) before deploying from the app. Frontend must
+also adopt the v5 encodings in `wrappers/opcodes.ts` (roulette columns
+44–46, slots rand(20) symbols, keno partial tiers, mines StartSession
+arg, hi-lo streak session/actions, sessionOf appended fields, all
+paytables/reserves) — the v4 frontend copy/math does not match v5.
 
 ## Known limits — read before mainnet value
 
@@ -531,7 +526,7 @@ the v4 layout in `wrappers/init.mjs` before deploying from the app.
   owner-address token forever; v2 (Fortuna, code hash
   `6F4290025753D18540D462814F403806E8D832C1BD7B1EE8EBD508521339F7DD`,
   predicted house `0QDEPXQOWVXQcpMKCN8IDArpMDYoCkpTpWsXXRgiT6n2yUVk` for the
-  same owner) is superseded by hash-chain randomness (v3, never deployed; v4 is the deploy candidate). The old house
+  same owner) is superseded by hash-chain randomness (v3/v4 never deployed; v5 is the deploy candidate). The old house
   holds ~0.6 testnet TON; recovering it is likely not worth it.
 - `buybackBalance` is an accounting pot only — buyback execution is a
   separate, owner-run process. `stakerPot` is distributed on-chain (see

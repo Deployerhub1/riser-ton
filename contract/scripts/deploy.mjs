@@ -8,7 +8,7 @@
 //   OWNER_ADDRESS=UQ... NETWORK=mainnet node scripts/deploy.mjs
 // Optional: KEEPER_ADDRESS=... sets the initial keeper (default: the
 // owner; the keeper can also be changed later with SetKeeper 0x5249530C).
-// v4 randomness is a keeper hash chain — there is no Fortuna address.
+// Randomness is a keeper hash chain — there is no Fortuna address.
 import { readFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';

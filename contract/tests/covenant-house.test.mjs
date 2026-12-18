@@ -1,4 +1,5 @@
-// Sandbox tests for CovenantHouse.tolk v3 (keeper hash-chain randomness).
+// Sandbox tests for CovenantHouse.tolk (keeper hash-chain randomness;
+// v5 RTP paytables — JS mirrors below are the RTP-v5-spec tables).
 // Mocks: a treasury as keeper (commits chains, reveals links) and a
 // treasury as houseJettonWallet (sends transfer notifications, receives
 // JettonTransfer messages). No real jetton.
@@ -25,36 +26,42 @@ function rand(beta, counter, n) {
 }
 const REDS = new Set([1,3,5,7,9,12,14,16,18,19,21,23,25,27,30,32,34,36]);
 const PLINKO = {
-  0: [560,210,110,100,50,100,110,210,560],
-  1: [1300,300,130,70,40,70,130,300,1300],
-  2: [2900,400,150,30,20,30,150,400,2900],
+  0: [537,202,106,96,48,96,106,202,537],
+  1: [2017,336,168,34,25,34,168,336,2017],
+  2: [2781,384,144,29,19,29,144,384,2781],
 };
 function jsMult(game, choice, picks, beta) {
   let counter = 0;
   const draw = (n) => rand(beta, counter++, n);
   if (game === 0) {
     const sum = draw(6) + 1 + draw(6) + 1;
-    if (choice === 0) return sum < 7 ? 230 : 0;
-    if (choice === 1) return sum > 7 ? 230 : 0;
-    if (choice === 2) return sum === 7 ? 576 : 0;
+    if (choice === 0) return sum < 7 ? 228 : 0;
+    if (choice === 1) return sum > 7 ? 228 : 0;
+    if (choice === 2) return sum === 7 ? 570 : 0;
     const ways = [0,0,1,2,3,4,5,6,5,4,3,2,1][sum];
-    return sum === choice - 1 ? Math.floor(3456 / ways) : 0;
+    return sum === choice - 1 ? 3420 / ways : 0;
   }
   if (game === 1) {
     const pocket = draw(37);
-    if (choice <= 36) return pocket === choice ? 3600 : 0;
+    if (choice <= 36) return pocket === choice ? 3500 : 0;
     if (pocket === 0) return 0;
-    if (choice === 37) return REDS.has(pocket) ? 200 : 0;
-    if (choice === 38) return REDS.has(pocket) ? 0 : 200;
-    if (choice === 39) return pocket % 2 === 0 ? 200 : 0;
-    if (choice === 40) return pocket % 2 === 1 ? 200 : 0;
-    if (choice === 41) return pocket <= 12 ? 300 : 0;
-    if (choice === 42) return pocket >= 13 && pocket <= 24 ? 300 : 0;
-    return pocket >= 25 ? 300 : 0;
+    if (choice === 37) return REDS.has(pocket) ? 195 : 0;
+    if (choice === 38) return REDS.has(pocket) ? 0 : 195;
+    if (choice === 39) return pocket % 2 === 0 ? 195 : 0;
+    if (choice === 40) return pocket % 2 === 1 ? 195 : 0;
+    if (choice === 41) return pocket <= 12 ? 293 : 0;
+    if (choice === 42) return pocket >= 13 && pocket <= 24 ? 293 : 0;
+    if (choice === 43) return pocket >= 25 ? 293 : 0;
+    if (choice === 44) return pocket % 3 === 1 ? 293 : 0;
+    if (choice === 45) return pocket % 3 === 2 ? 293 : 0;
+    return pocket % 3 === 0 ? 293 : 0;
   }
   if (game === 2) {
-    const [a, b, c] = [draw(6), draw(6), draw(6)];
-    if (a === b && b === c) return a === 0 ? 2500 : a === 1 ? 1000 : (a === 2 || a === 3) ? 500 : 200;
+    // 20-stop weighted strip: STAR5 CHY4 BELL4 GEM3 BAR2 SEVEN2
+    const sym = (stop) => stop < 5 ? 0 : stop < 9 ? 1 : stop < 13 ? 2
+      : stop < 16 ? 3 : stop < 18 ? 4 : 5;
+    const [a, b, c] = [sym(draw(20)), sym(draw(20)), sym(draw(20))];
+    if (a === b && b === c) return [400,600,800,1000,1500,6000][a];
     return (a === b || b === c || a === c) ? 150 : 0;
   }
   if (game === 3) {
@@ -67,10 +74,17 @@ function jsMult(game, choice, picks, beta) {
     while (drawn.size < 10) drawn.add(draw(40) + 1);
     let hits = 0;
     for (const n of drawn) if ((picks >> BigInt(n)) & 1n) hits++;
-    // per-pick full-card table; partial hits pay 0
-    const KENO = [0, 380, 1600, 7800, 40000, 245400, 1718000, 14600000,
-      160600000, 2570000000, 79680000000];
-    return hits === choice ? KENO[choice] : 0;
+    // partial-hit tiers x100, top capped at 10,000x
+    const KENO = {
+      1: {1:380}, 2: {1:30,2:1450}, 3: {2:215,3:5400},
+      4: {2:130,3:785,4:15700}, 5: {3:485,4:4350,5:38800},
+      6: {3:215,4:860,5:21500,6:86200},
+      7: {3:165,4:550,5:4400,6:38500,7:275000},
+      8: {4:495,5:2480,6:14900,7:148700,8:495800},
+      9: {5:2000,6:10000,7:59900,8:399200,9:1000000},
+      10: {5:1010,6:5050,7:25300,8:126300,9:1000000,10:1000000},
+    };
+    return KENO[choice][hits] ?? 0;
   }
   const drawCard = (used) => {
     for (;;) { const card = draw(52); if (!used.has(card)) { used.add(card); return card; } }
@@ -90,9 +104,9 @@ function jsMult(game, choice, picks, beta) {
       if (bankerDraw) bt = (bt + pip(drawCard(used))) % 10;
     }
     const winner = pt > bt ? 0 : bt > pt ? 1 : 2;
-    if (choice === 2) return winner === 2 ? 900 : 0;
+    if (choice === 2) return winner === 2 ? 1010 : 0;
     if (winner === 2) return 100;
-    return winner === choice ? (choice === 1 ? 195 : 200) : 0; // banker 1.95x
+    return winner === choice ? (choice === 1 ? 186 : 191) : 0;
   }
   // hilo
   const used = new Set();
@@ -383,7 +397,7 @@ test('play escrows stake, reserves max payout + one chain link, stores seed/atta
   c.ok(await c.play(GAME.Dice, 0, 100n * TOK, 0n, c.player, toNano('0.005'), 424242n));
   assert.equal(await c.vaultOf(c.player.address), vault0 - 100n * TOK);
   assert.equal(await c.num('bank'), bank0 + 100n * TOK);
-  assert.equal(await c.num('reserved'), 230n * TOK);
+  assert.equal(await c.num('reserved'), 228n * TOK);
   assert.equal(await c.num('nonce'), 1n);
   assert.equal(await c.num('pendingCount'), 1n);
   const p = await c.pendingOf(1);
@@ -393,7 +407,7 @@ test('play escrows stake, reserves max payout + one chain link, stores seed/atta
   assert.equal(p.deadline, BigInt(now + 600));
   assert.equal(p.playerSeed, 424242n);
   assert.equal(p.attached, toNano('0.005'));
-  assert.equal(p.maxPayout, 230n * TOK);
+  assert.equal(p.maxPayout, 228n * TOK);
   assert.equal(p.linkIndex, 0);
   // link reserved, not consumed: commitment/revealsLeft unchanged
   const cd = await c.chainData();
@@ -407,11 +421,11 @@ test('reveal win pays vault, refunds attach excess, records proof, advances chai
   const c = await setup();
   const bank0 = await c.num('bank');
   const vault0 = await c.vaultOf(c.player.address);
-  const played = await c.playFor(GAME.Dice, 0, 100n * TOK, 0n, (m) => m === 230);
+  const played = await c.playFor(GAME.Dice, 0, 100n * TOK, 0n, (m) => m === 228);
   const res = await c.reveal(1);
   c.ok(res);
-  assert.equal(await c.vaultOf(c.player.address), vault0 - 100n * TOK + 230n * TOK);
-  assert.equal(await c.num('bank'), bank0 + 100n * TOK - 230n * TOK);
+  assert.equal(await c.vaultOf(c.player.address), vault0 - 100n * TOK + 228n * TOK);
+  assert.equal(await c.num('bank'), bank0 + 100n * TOK - 228n * TOK);
   assert.equal(await c.num('reserved'), 0n);
   assert.equal(await c.num('pendingCount'), 0n);
   assert.equal((await c.pendingOf(1)).found, false);
@@ -424,8 +438,8 @@ test('reveal win pays vault, refunds attach excess, records proof, advances chai
   assert.equal(last.beta, played.beta);
   assert.equal(last.reveal, played.reveal);
   assert.equal(last.playerSeed, played.seed);
-  assert.equal(last.multX100, 230);
-  assert.equal(last.payout, 230n * TOK);
+  assert.equal(last.multX100, 228);
+  assert.equal(last.payout, 228n * TOK);
   assert.equal(last.timedOut, false);
   // beta recomputes from the documented cell layout
   assert.equal(last.beta, betaFor({
@@ -468,7 +482,7 @@ test('reveal loss without dead wallet keeps 15% in bank', async () => {
 test('reveal is keeper-only; wrong reveal and non-head queryId rejected, state intact', async () => {
   const c = await setup();
   const vault0 = await c.vaultOf(c.player.address);
-  const played = await c.playFor(GAME.Dice, 0, 100n * TOK, 0n, (m) => m === 230);
+  const played = await c.playFor(GAME.Dice, 0, 100n * TOK, 0n, (m) => m === 228);
   c.fails(await c.revealRaw(1, played.reveal, c.player), 119); // not keeper
   c.fails(await c.revealRaw(1, played.reveal, c.owner), 119); // owner is not keeper
   c.fails(await c.revealRaw(1, 12345n), 121); // H(reveal) != commitment
@@ -477,7 +491,7 @@ test('reveal is keeper-only; wrong reveal and non-head queryId rejected, state i
   assert.equal(await c.vaultOf(c.player.address), vault0 - 100n * TOK);
   assert.equal((await c.chainData()).revealsLeft, 1000);
   c.ok(await c.reveal(1)); // real reveal still settles
-  assert.equal(await c.vaultOf(c.player.address), vault0 + 130n * TOK);
+  assert.equal(await c.vaultOf(c.player.address), vault0 + 128n * TOK);
   // reveal with nothing pending
   c.fails(await c.revealRaw(2, c.chain.reveals[c.chain.idx]), 111);
 });
@@ -493,8 +507,8 @@ test('timeout pays max payout, no loss split, refund, link NOT consumed and reus
   c.blockchain.now = Number(p.deadline) + 1;
   const res = await c.timeout(1, c.owner); // anyone may settle a timeout
   c.ok(res);
-  assert.equal(await c.vaultOf(c.player.address), vault0 - 100n * TOK + 230n * TOK);
-  assert.equal(await c.num('bank'), bank0 + 100n * TOK - 230n * TOK);
+  assert.equal(await c.vaultOf(c.player.address), vault0 - 100n * TOK + 228n * TOK);
+  assert.equal(await c.num('bank'), bank0 + 100n * TOK - 228n * TOK);
   assert.equal(await c.num('reserved'), 0n);
   assert.equal(await c.num('stakerPot'), 0n); // house fault: no split
   assert.equal(await c.num('buybackBalance'), 0n);
@@ -504,14 +518,14 @@ test('timeout pays max payout, no loss split, refund, link NOT consumed and reus
   assert.ok(refund !== null && refund <= toNano('0.003') && refund > toNano('0.0029'));
   const last = await c.lastOf(c.player.address);
   assert.equal(last.timedOut, true);
-  assert.equal(last.payout, 230n * TOK);
+  assert.equal(last.payout, 228n * TOK);
   assert.equal(last.beta, 0n);
   assert.equal(last.reveal, 0n);
   const cd1 = await c.chainData();
   assert.equal(cd1.commitment, cd0.commitment); // link not consumed
   assert.equal(cd1.revealsLeft, cd0.revealsLeft);
   // next round reveals against the same link
-  const played = await c.playFor(GAME.Dice, 0, 100n * TOK, 0n, (m) => m === 230);
+  const played = await c.playFor(GAME.Dice, 0, 100n * TOK, 0n, (m) => m === 228);
   assert.equal(played.reveal, c.chain.reveals[0]);
   c.ok(await c.reveal(2));
   assert.equal((await c.lastOf(c.player.address)).timedOut, false);
@@ -530,7 +544,7 @@ test('play validation: bad game/choice/stake/TON rejected', async () => {
   const c = await setup();
   c.fails(await c.play(7, 0, 100n * TOK));
   c.fails(await c.play(GAME.Dice, 14, 100n * TOK));
-  c.fails(await c.play(GAME.Roulette, 44, 100n * TOK));
+  c.fails(await c.play(GAME.Roulette, 47, 100n * TOK)); // 44/45/46 are columns now
   c.fails(await c.play(GAME.Keno, 3, 100n * TOK, (1n << 1n) | (1n << 2n)));
   c.fails(await c.play(GAME.Dice, 0, TOK / 2n));
   c.fails(await c.play(GAME.Keno, 1, 10001n * TOK, 1n << 5n));
@@ -541,17 +555,20 @@ test('play validation: bad game/choice/stake/TON rejected', async () => {
 test('each game settles at the independently computed multiplier', async () => {
   const c = await setup();
   const cases = [
-    { game: GAME.Dice, choice: 8, picks: 0n, want: (m) => m === 576 },
-    { game: GAME.Roulette, choice: 7, picks: 0n, want: (m) => m === 3600 },
+    { game: GAME.Dice, choice: 8, picks: 0n, want: (m) => m === 570 },
+    { game: GAME.Dice, choice: 3, picks: 0n, want: (m) => m === 3420 }, // exact 2: 34.2x
+    { game: GAME.Roulette, choice: 7, picks: 0n, want: (m) => m === 3500 },
+    { game: GAME.Roulette, choice: 44, picks: 0n, want: (m) => m === 293 }, // column 1
+    { game: GAME.Roulette, choice: 37, picks: 0n, want: (m) => m === 195 },
     { game: GAME.Slots, choice: 0, picks: 0n, want: (m) => m >= 150 },
     { game: GAME.Plinko, choice: 2, picks: 0n, want: (m) => m > 0 },
     { game: GAME.Keno, choice: 1, picks: 1n << 5n, want: (m) => m === 380 },
-    { game: GAME.Keno, choice: 3, picks: (1n << 1n) | (1n << 2n) | (1n << 3n), want: (m) => m === 7800 },
-    // 5-pick full card: 2454x; stake 10 pays 24,540 — above the old
-    // 10,000 payout cap, proving settlement is uncapped at the new mult
-    { game: GAME.Keno, choice: 5, picks: (1n << 1n) | (1n << 2n) | (1n << 3n) | (1n << 4n) | (1n << 5n), want: (m) => m === 245400 },
-    { game: GAME.Baccarat, choice: 1, picks: 0n, want: (m) => m === 195 },
-    { game: GAME.Baccarat, choice: 2, picks: 0n, want: (m) => m === 900 },
+    { game: GAME.Keno, choice: 3, picks: (1n << 1n) | (1n << 2n) | (1n << 3n), want: (m) => m === 5400 },
+    // partial hit: 5-pick with exactly 3 hits pays 4.85x
+    { game: GAME.Keno, choice: 5, picks: (1n << 1n) | (1n << 2n) | (1n << 3n) | (1n << 4n) | (1n << 5n), want: (m) => m === 485 },
+    { game: GAME.Baccarat, choice: 0, picks: 0n, want: (m) => m === 191 },
+    { game: GAME.Baccarat, choice: 1, picks: 0n, want: (m) => m === 186 },
+    { game: GAME.Baccarat, choice: 2, picks: 0n, want: (m) => m === 1010 },
     { game: GAME.HiLo, choice: 0, picks: 0n, want: (m) => m === 190 },
   ];
   let q = 0;
@@ -572,25 +589,27 @@ test('each game settles at the independently computed multiplier', async () => {
   }
 });
 
-test('partial payout splits only the net loss; keno uncapped; baccarat tie push', async () => {
+test('partial payout splits only the net loss; keno partial tiers; baccarat tie push', async () => {
   const c = await setup();
   const bank0 = await c.num('bank');
-  await c.playFor(GAME.Plinko, 0, 100n * TOK, 0n, (m) => m === 50);
+  // plinko low centre bucket pays 0.48x: net loss 52 splits 15/10/5%
+  await c.playFor(GAME.Plinko, 0, 100n * TOK, 0n, (m) => m === 48);
   c.ok(await c.reveal(1));
-  assert.equal(await c.num('deadPending'), 7n * TOK + TOK / 2n);
-  assert.equal(await c.num('stakerPot'), 5n * TOK);
-  assert.equal(await c.num('buybackBalance'), 2n * TOK + TOK / 2n);
-  assert.equal(await c.num('bank'), bank0 + 100n * TOK - 50n * TOK - 15n * TOK);
+  assert.equal(await c.num('deadPending'), 7n * TOK + (8n * TOK) / 10n);
+  assert.equal(await c.num('stakerPot'), 5n * TOK + (2n * TOK) / 10n);
+  assert.equal(await c.num('buybackBalance'), 2n * TOK + (6n * TOK) / 10n);
+  assert.equal(await c.num('bank'),
+    bank0 + 100n * TOK - 48n * TOK - (156n * TOK) / 10n);
 
-  // Keno max stake, full card: reserved and payout are stake * mult
-  // exactly (780,000), far above the removed 10,000 payout cap.
+  // Keno max stake, 3-pick full card 54x: reserved and payout are
+  // stake * mult exactly (540,000) — no absolute payout cap.
   const picks = (1n << 1n) | (1n << 2n) | (1n << 3n);
-  await c.playFor(GAME.Keno, 3, 10000n * TOK, picks, (m) => m === 7800);
-  assert.equal(await c.num('reserved'), 780000n * TOK);
+  await c.playFor(GAME.Keno, 3, 10000n * TOK, picks, (m) => m === 5400);
+  assert.equal(await c.num('reserved'), 540000n * TOK);
   c.ok(await c.reveal(2));
   const last = await c.lastOf(c.player.address);
-  assert.equal(last.multX100, 7800);
-  assert.equal(last.payout, 780000n * TOK);
+  assert.equal(last.multX100, 5400);
+  assert.equal(last.payout, 540000n * TOK);
 
   const staker0 = await c.num('stakerPot');
   await c.playFor(GAME.Baccarat, 0, 100n * TOK, 0n, (m) => m === 100);
@@ -599,54 +618,47 @@ test('partial payout splits only the net loss; keno uncapped; baccarat tie push'
   assert.equal(await c.num('stakerPot'), staker0);
 });
 
-test('economics: keno reserve = stake * mult exact, no payout cap; banker reserves 195', async () => {
-  // Bank must cover the 10-pick 1-token reserve (796,800,000) below.
+test('economics: keno partial tiers, reserve = stake * top tier (<=10,000x); baccarat reserves', async () => {
   const c = await setup({ fundBank: 1_000_000_000n * TOK });
   const mask = (n) => { let m = 0n; for (let i = 1; i <= n; i++) m |= 1n << BigInt(i); return m; };
-  // 1-pick: 3.8x (was flat 80x = 2000% RTP); stake 100 -> reserve 380
-  c.ok(await c.play(GAME.Keno, 1, 100n * TOK, mask(1)));
-  assert.equal((await c.pendingOf(1)).maxPayout, 380n * TOK);
-  assert.equal(await c.num('reserved'), 380n * TOK);
-  c.ok(await c.reveal(1));
-  // 5-pick: 2454x (~93.98% RTP); stake 3 -> reserve 7362 exactly
-  c.ok(await c.play(GAME.Keno, 5, 3n * TOK, mask(5)));
-  assert.equal((await c.pendingOf(2)).maxPayout, 7362n * TOK);
-  c.ok(await c.reveal(2));
-  // 6-pick: 17180x at the 1-token minimum stake reserves the full
-  // 17,180 (the old 10,000 payout cap bound even here)
-  c.ok(await c.play(GAME.Keno, 6, 1n * TOK, mask(6)));
-  assert.equal((await c.pendingOf(3)).maxPayout, 17180n * TOK);
-  c.ok(await c.reveal(3));
-  // 10-pick: 796,800,000x; reserve is exact, not capped
-  c.ok(await c.play(GAME.Keno, 10, 1n * TOK, mask(10)));
-  assert.equal((await c.pendingOf(4)).maxPayout, 796800000n * TOK);
-  c.ok(await c.reveal(4));
-  // 1-pick at max stake: 3.8x * 10,000 = 38,000 reserve (old cap bound
-  // even this); stake cap itself still rejects 10,001 (validation test)
-  c.ok(await c.play(GAME.Keno, 1, 10000n * TOK, mask(1)));
-  assert.equal((await c.pendingOf(5)).maxPayout, 38000n * TOK);
-  c.ok(await c.reveal(5));
+  // reserve = stake * top-tier mult per pick count, exact
+  const cases = [
+    [1, 100n, 380n], [2, 100n, 1450n], [5, 3n, 1164n], // 3 * 388
+    [6, 1n, 862n], [9, 1n, 10000n], [10, 1n, 10000n], // 10,000x cap
+    [1, 10000n, 38000n], // max stake; cap rejects 10,001 (validation)
+  ];
+  let q = 0;
+  for (const [pick, stake, reserve] of cases) {
+    q += 1;
+    c.ok(await c.play(GAME.Keno, pick, stake * TOK, mask(pick)));
+    assert.equal((await c.pendingOf(q)).maxPayout, reserve * TOK, `pick ${pick}`);
+    assert.equal(await c.num('reserved'), reserve * TOK);
+    c.ok(await c.reveal(q));
+  }
   assert.equal(await c.num('reserved'), 0n);
-  // partial keno hits pay 0 (only a full card pays)
+  // partial hits pay their tier: 2-pick 1 hit = 0.30x; below-tier = 0
+  q += 1;
+  await c.playFor(GAME.Keno, 2, 10n * TOK, mask(2), (m) => m === 30);
+  c.ok(await c.reveal(q));
+  assert.equal((await c.lastOf(c.player.address)).payout, 3n * TOK);
+  q += 1;
   await c.playFor(GAME.Keno, 3, 10n * TOK, mask(3), (m) => m === 0);
-  c.ok(await c.reveal(6));
+  c.ok(await c.reveal(q));
   assert.equal((await c.lastOf(c.player.address)).payout, 0n);
-  // baccarat banker reserves/pays 1.95x, player 2x, tie 9x
-  c.ok(await c.play(GAME.Baccarat, 1, 100n * TOK));
-  assert.equal((await c.pendingOf(7)).maxPayout, 195n * TOK);
-  c.ok(await c.reveal(7));
-  c.ok(await c.play(GAME.Baccarat, 0, 100n * TOK));
-  assert.equal((await c.pendingOf(8)).maxPayout, 200n * TOK);
-  c.ok(await c.reveal(8));
-  c.ok(await c.play(GAME.Baccarat, 2, 100n * TOK));
-  assert.equal((await c.pendingOf(9)).maxPayout, 900n * TOK);
-  c.ok(await c.reveal(9));
-  // Bank-cover check is the house protection now: with a small bank a
-  // 10-pick 1-token play (796,800,000 reserve) is rejected outright,
-  // and a 6-pick play is rejected when the bank cannot cover 17,180.
+  // baccarat reserves: banker 1.86x, player 1.91x, tie 10.10x
+  for (const [choice, reserve] of [[1, 186n], [0, 191n], [2, 1010n]]) {
+    q += 1;
+    c.ok(await c.play(GAME.Baccarat, choice, 100n * TOK));
+    assert.equal((await c.pendingOf(q)).maxPayout, reserve * TOK);
+    c.ok(await c.reveal(q));
+  }
+  // Bank-cover check is the house protection: with 10,000 bank a
+  // 10-pick 1-token play (10,000 reserve; needs bank+stake >=
+  // reserved, i.e. exactly covered) passes, but 2 tokens (20,000
+  // reserve) and a 6-pick 100-token play (86,200 reserve) reject.
   const small = await setup({ fundBank: 10000n * TOK, deposit: 1000n * TOK });
-  small.fails(await small.play(GAME.Keno, 10, 1n * TOK, mask(10)));
-  small.fails(await small.play(GAME.Keno, 6, 1n * TOK, mask(6)));
+  small.fails(await small.play(GAME.Keno, 10, 2n * TOK, mask(10)));
+  small.fails(await small.play(GAME.Keno, 6, 100n * TOK, mask(6)));
   assert.equal(await small.num('pendingCount'), 0n);
   assert.equal(await small.num('reserved'), 0n);
 });
@@ -675,13 +687,13 @@ test('owner withdraw bank: non-owner rejected, reserved part untouchable', async
     beginCell().storeUint(OP.OwnerWithdrawBank, 32).storeCoins(1n * TOK).endCell()));
   c.ok(await c.play(GAME.Dice, 0, 100n * TOK));
   assert.equal(await c.num('bank'), 1100n * TOK);
-  assert.equal(await c.num('reserved'), 230n * TOK);
+  assert.equal(await c.num('reserved'), 228n * TOK);
   c.fails(await c.send(c.owner, toNano('0.05'),
-    beginCell().storeUint(OP.OwnerWithdrawBank, 32).storeCoins(871n * TOK).endCell()));
+    beginCell().storeUint(OP.OwnerWithdrawBank, 32).storeCoins(873n * TOK).endCell()));
   assert.equal(await c.num('bank'), 1100n * TOK);
   c.ok(await c.send(c.owner, toNano('0.05'),
-    beginCell().storeUint(OP.OwnerWithdrawBank, 32).storeCoins(870n * TOK).endCell()));
-  assert.equal(await c.num('bank'), 230n * TOK);
+    beginCell().storeUint(OP.OwnerWithdrawBank, 32).storeCoins(872n * TOK).endCell()));
+  assert.equal(await c.num('bank'), 228n * TOK);
   c.fails(await c.send(c.owner, toNano('0.05'),
     beginCell().storeUint(OP.OwnerWithdrawBank, 32).storeCoins(1n).endCell()));
 });
@@ -925,7 +937,7 @@ test('houseData stack order is exactly as documented (23 fields)', async () => {
   assert.equal(s.readBigNumber(), 1n); // 10 nonce
   assert.equal(s.readBigNumber(), 0n); // 11 stakerPot
   assert.equal(s.readBigNumber(), 0n); // 12 buybackBalance
-  assert.equal(s.readBigNumber(), 230n * TOK); // 13 reserved
+  assert.equal(s.readBigNumber(), 228n * TOK); // 13 reserved
   assert.equal(s.readBigNumber(), 0n); // 14 deadPending
   assert.equal(s.readBoolean(), true); // 15 chainActive
   assert.equal(s.readBigNumber(), chainHash(c.chain.reveals[0])); // 16 chainCommitment
@@ -944,7 +956,7 @@ test('Reclaim opcode is a TimeoutSettle alias (pays max, not just stake)', async
   const p = await c.pendingOf(1);
   c.blockchain.now = Number(p.deadline) + 1;
   c.ok(await c.timeout(1, c.player, OP.Reclaim));
-  assert.equal(await c.vaultOf(c.player.address), vault0 + 130n * TOK);
+  assert.equal(await c.vaultOf(c.player.address), vault0 + 128n * TOK);
   assert.equal((await c.lastOf(c.player.address)).timedOut, true);
 });
 

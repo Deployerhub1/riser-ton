@@ -1,5 +1,25 @@
 import { beginCell } from "@ton/core";
-import { BACCARAT_MULTS, KENO_MULTS, MINES_EDGE, statedExactSum, type TableId } from "@/data/tables";
+import {
+  BACCARAT_MULTS,
+  BLACKJACK_MULTS,
+  DICE_MULTS,
+  HEADS_UP_MULT,
+  HILO_SINGLE_MULT,
+  HILO_STREAK_CAP,
+  HILO_STREAK_START,
+  HOLDEM_MULTS,
+  MINES_EDGE,
+  MINES_MAX_MULT,
+  PLINKO_MULTS,
+  ROULETTE_MULTS,
+  SLOT_PAIR_MULT,
+  SLOT_STRIP,
+  SLOT_TRIPLES,
+  TWO_SEAT_MULTS,
+  kenoMult,
+  statedExactSum,
+  type TableId,
+} from "@/data/tables";
 
 export type Suit = "spade" | "heart" | "diamond" | "club";
 export type Card = { rank: string; suit: Suit };
@@ -26,13 +46,6 @@ export type Show = {
 const RANKS = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"];
 const SUITS: Suit[] = ["spade", "heart", "diamond", "club"];
 const REDS = new Set([1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36]);
-const STRIP = ["7", "BAR", "GEM", "BELL", "CHY", "STAR"];
-
-const PLINKO: Record<string, number[]> = {
-  low: [5.6, 2.1, 1.1, 1, 0.5, 1, 1.1, 2.1, 5.6],
-  medium: [13, 3, 1.3, 0.7, 0.4, 0.7, 1.3, 3, 13],
-  high: [29, 4, 1.5, 0.3, 0.2, 0.3, 1.5, 4, 29],
-};
 
 export function randInt(n: number) {
   const buf = new Uint32Array(1);
@@ -118,9 +131,9 @@ export function rollDice(mark: string, stake: number, rng: Rand = randInt): Show
   const b = rng(6) + 1;
   const sum = a + b;
   let mult = 0;
-  if (mark === "under") mult = sum < 7 ? 2.3 : 0;
-  else if (mark === "over") mult = sum > 7 ? 2.3 : 0;
-  else if (mark === "seven") mult = sum === 7 ? 5.76 : 0;
+  if (mark === "under") mult = sum < 7 ? DICE_MULTS.underOver : 0;
+  else if (mark === "over") mult = sum > 7 ? DICE_MULTS.underOver : 0;
+  else if (mark === "seven") mult = sum === 7 ? DICE_MULTS.seven : 0;
   else if (mark.startsWith("sum ")) {
     const want = Number(mark.slice(4));
     mult = sum === want ? (statedExactSum(want) ?? 0) : 0;
@@ -132,31 +145,36 @@ export function spinWheel(mark: string, stake: number, rng: Rand = randInt): Sho
   const pocket = rng(37);
   const color = pocket === 0 ? "green" : REDS.has(pocket) ? "red" : "black";
   let mult = 0;
-  if (mark.startsWith("straight ")) mult = pocket === Number(mark.slice(9)) ? 36 : 0;
-  else if (mark === "red" || mark === "black") mult = pocket !== 0 && color === mark ? 2 : 0;
-  else if (mark === "even") mult = pocket !== 0 && pocket % 2 === 0 ? 2 : 0;
-  else if (mark === "odd") mult = pocket % 2 === 1 ? 2 : 0;
+  if (mark.startsWith("straight ")) mult = pocket === Number(mark.slice(9)) ? ROULETTE_MULTS.straight : 0;
+  else if (mark === "red" || mark === "black") mult = pocket !== 0 && color === mark ? ROULETTE_MULTS.evenMoney : 0;
+  else if (mark === "even") mult = pocket !== 0 && pocket % 2 === 0 ? ROULETTE_MULTS.evenMoney : 0;
+  else if (mark === "odd") mult = pocket % 2 === 1 ? ROULETTE_MULTS.evenMoney : 0;
   else if (mark.endsWith("dozen")) {
     const band = mark.startsWith("1") ? [1, 12] : mark.startsWith("2") ? [13, 24] : [25, 36];
-    mult = pocket >= band[0] && pocket <= band[1] ? 3 : 0;
+    mult = pocket >= band[0] && pocket <= band[1] ? ROULETTE_MULTS.dozenColumn : 0;
+  } else if (mark.endsWith("column")) {
+    // Columns run down the board: 1st = 1,4,…34; 2nd = 2,5,…35; 3rd = 3,6,…36. Zero loses.
+    const want = mark.startsWith("1") ? 1 : mark.startsWith("2") ? 2 : 0;
+    mult = pocket !== 0 && pocket % 3 === want ? ROULETTE_MULTS.dozenColumn : 0;
   }
   return paid(stake, mult, `${color} ${pocket}`, { pocket });
 }
 
 export function spinSlots(stake: number, rng: Rand = randInt): Show {
-  const reels: [string, string, string] = [STRIP[rng(STRIP.length)], STRIP[rng(STRIP.length)], STRIP[rng(STRIP.length)]];
+  // Each reel is one draw of 20 stops (SLOT_STRIP): STAR×5, CHY×4,
+  // BELL×4, GEM×3, BAR×2, 7×2 — the same mapping the house pays on.
+  const reels: [string, string, string] = [SLOT_STRIP[rng(20)], SLOT_STRIP[rng(20)], SLOT_STRIP[rng(20)]];
   const [a, b, c] = reels;
   let mult = 0;
-  if (a === b && b === c) {
-    mult = a === "7" ? 25 : a === "BAR" ? 10 : a === "GEM" || a === "BELL" ? 5 : 2;
-  } else if (a === b || b === c || a === c) mult = 1.5;
+  if (a === b && b === c) mult = SLOT_TRIPLES[a] ?? 0;
+  else if (a === b || b === c || a === c) mult = SLOT_PAIR_MULT;
   return paid(stake, mult, reels.join(" "), { reels });
 }
 
 export function dropPlinko(risk: string, stake: number, rng: Rand = randInt): Show {
   let rights = 0;
   for (let i = 0; i < 8; i++) if (rng(2) === 1) rights += 1;
-  const table = PLINKO[risk] ?? PLINKO.low;
+  const table = PLINKO_MULTS[risk as keyof typeof PLINKO_MULTS] ?? PLINKO_MULTS.low;
   const mult = table[rights] ?? 0;
   return paid(stake, mult, `${risk} bucket ${rights}`, { bucket: rights });
 }
@@ -167,10 +185,9 @@ export function drawKeno(picks: number[], stake: number, rng?: Rand): Show {
     ? drawDistinct(rng, 40, 10).map((n) => n + 1).sort((a, b) => a - b)
     : shuffle(Array.from({ length: 40 }, (_, i) => i + 1)).slice(0, 10).sort((a, b) => a - b);
   const hits = picks.filter((n) => draw.includes(n));
-  const full = picks.length > 0 && hits.length === picks.length;
-  const mult = full ? (KENO_MULTS[picks.length - 1] ?? 0) : 0;
-  let payout = stake * mult;
-  const tone: Tone = payout > stake ? "gain" : payout === 0 ? "loss" : "push";
+  const mult = kenoMult(picks.length, hits.length);
+  const payout = stake * mult;
+  const tone: Tone = payout > stake ? "gain" : payout === 0 ? "loss" : payout === stake ? "push" : "gain";
   return {
     stake,
     result: `${hits.length}/${picks.length} hit`,
@@ -258,7 +275,7 @@ export function dealHiLo(call: string, stake: number, rng?: Rand): Show {
     tone = "push";
   } else {
     const hit = call === "Higher" ? cmp > 0 : cmp < 0;
-    mult = hit ? 1.9 : 0;
+    mult = hit ? HILO_SINGLE_MULT : 0;
     tone = hit ? "gain" : "loss";
   }
   const { payout } = money(stake, mult);
@@ -271,16 +288,201 @@ export function dealHiLo(call: string, stake: number, rng?: Rand): Show {
   };
 }
 
-export function placeMines() {
-  return shuffle(Array.from({ length: 25 }, (_, i) => i)).slice(0, 3);
+/* ------------------------------------------------------------------ */
+/* Hi-Lo streak: first card shown, call higher/lower from a depleting  */
+/* 52-card deck. Same rank pushes and the card is used up; a miss      */
+/* loses the stake; cash out after any hit; auto-cashout at 20×.       */
+/*                                                                     */
+/* The cash-out multiplier starts at 0.95×. Each hit multiplies it by  */
+/* (cards left − same-rank cards left) / winning cards left, counted   */
+/* before that card is drawn. In preview the whole card sequence is   */
+/* known, so the multiplier is rebuilt from the cards. Live on TON    */
+/* the house keeps only the current card (cardsA) plus the multiplier */
+/* itself (sessionOf hiloMultScaled, x1e18) and the hit count         */
+/* (hiloHits) — those chain values are what a live streak is priced   */
+/* from, never a rebuilt history.                                     */
+/* ------------------------------------------------------------------ */
+
+/** Hits in a streak card sequence: rank changes (a miss would have ended it). */
+export function hiloStreakHits(cards: Card[]): number {
+  let hits = 0;
+  for (let i = 1; i < cards.length; i++) if (cards[i].rank !== cards[i - 1].rank) hits += 1;
+  return hits;
 }
 
-/** Cash-out multiplier after `safe` safe tiles: fair odds x 0.97, 2dp. */
-export function mineMult(safe: number) {
+/**
+ * Cash-out multiplier for a streak showing `cards` (first card first),
+ * capped at 20×. With no hit yet this is the 0.95× starting point,
+ * which cannot be cashed out.
+ */
+export function hiloStreakMult(cards: Card[]): number {
+  let mult = HILO_STREAK_START;
+  const seen = new Map<string, number>();
+  if (cards.length) seen.set(cards[0].rank, 1);
+  for (let i = 1; i < cards.length; i++) {
+    const prev = ORDER[cards[i - 1].rank];
+    const next = ORDER[cards[i].rank];
+    if (next !== prev) {
+      const remaining = 52 - i; // cards left before this draw
+      const matchLeft = 4 - (seen.get(cards[i - 1].rank) ?? 0);
+      // Winning cards left: every unseen card above (or below) the last rank.
+      let winning = 0;
+      for (const rank of RANKS) {
+        const left = 4 - (seen.get(rank) ?? 0);
+        if (next > prev ? ORDER[rank] > prev : ORDER[rank] < prev) winning += left;
+      }
+      if (winning > 0) mult *= (remaining - matchLeft) / winning;
+    }
+    seen.set(cards[i].rank, (seen.get(cards[i].rank) ?? 0) + 1);
+  }
+  return Math.min(HILO_STREAK_CAP, mult);
+}
+
+/** Cards left above / below / matching the last card of a streak. */
+export function hiloStreakOdds(cards: Card[]): { higher: number; lower: number; match: number; left: number } {
+  const seen = new Map<string, number>();
+  for (const card of cards) seen.set(card.rank, (seen.get(card.rank) ?? 0) + 1);
+  const last = cards.length ? ORDER[cards[cards.length - 1].rank] : 0;
+  let higher = 0;
+  let lower = 0;
+  let match = 0;
+  for (const rank of RANKS) {
+    const left = 4 - (seen.get(rank) ?? 0);
+    if (ORDER[rank] > last) higher += left;
+    else if (ORDER[rank] < last) lower += left;
+    else match = left;
+  }
+  return { higher, lower, match, left: 52 - cards.length };
+}
+
+/**
+ * Exact cash-out in raw RISER units, as the house pays it:
+ * floor(stake × 95/100 × product of step fractions), capped at 20×.
+ * Kept as an exact rational so no rounding drift creeps in.
+ */
+export function hiloStreakPayoutRaw(stakeRaw: bigint, cards: Card[]): bigint {
+  if (stakeRaw <= 0n || hiloStreakHits(cards) < 1) return 0n;
+  let num = 95n;
+  let den = 100n;
+  const seen = new Map<string, number>();
+  if (cards.length) seen.set(cards[0].rank, 1);
+  for (let i = 1; i < cards.length; i++) {
+    const prev = ORDER[cards[i - 1].rank];
+    const next = ORDER[cards[i].rank];
+    if (next !== prev) {
+      const remaining = 52 - i;
+      const matchLeft = 4 - (seen.get(cards[i - 1].rank) ?? 0);
+      let winning = 0;
+      for (const rank of RANKS) {
+        const left = 4 - (seen.get(rank) ?? 0);
+        if (next > prev ? ORDER[rank] > prev : ORDER[rank] < prev) winning += left;
+      }
+      if (winning > 0) {
+        num *= BigInt(remaining - matchLeft);
+        den *= BigInt(winning);
+      }
+    }
+    seen.set(cards[i].rank, (seen.get(cards[i].rank) ?? 0) + 1);
+  }
+  const exact = (stakeRaw * num) / den;
+  const cap = stakeRaw * BigInt(HILO_STREAK_CAP);
+  return exact > cap ? cap : exact;
+}
+
+/** What the cash-out would become if the next call hits (before the draw). */
+export function hiloStreakNextMult(cards: Card[], call: "Higher" | "Lower"): number {
+  const odds = hiloStreakOdds(cards);
+  const winning = call === "Higher" ? odds.higher : odds.lower;
+  if (winning <= 0) return 0;
+  return Math.min(HILO_STREAK_CAP, (hiloStreakMult(cards) * (odds.left - odds.match)) / winning);
+}
+
+/** Live streak multiplier from the house: sessionOf hiloMultScaled is M x1e18. */
+export function hiloMultFromScaled(scaled: bigint): number {
+  return Math.min(HILO_STREAK_CAP, Number(scaled) / 1e18);
+}
+
+/**
+ * Exact live cash-out in raw RISER units, as the house pays it:
+ * floor(stake x hiloMultScaled / 1e18), capped at 20x, and only after
+ * at least one hit (the house refuses a cash-out before that).
+ */
+export function hiloPayoutRawScaled(stakeRaw: bigint, scaled: bigint, hits: number): bigint {
+  if (stakeRaw <= 0n || hits < 1 || scaled <= 0n) return 0n;
+  const exact = (stakeRaw * scaled) / 1_000_000_000_000_000_000n;
+  const cap = stakeRaw * BigInt(HILO_STREAK_CAP);
+  return exact > cap ? cap : exact;
+}
+
+/**
+ * Cards left above / below / matching the current card of a live
+ * streak, counted from the house's dealtMask (bit c set = card c
+ * already seen; card c has rank c % 13, 0 = ace). This is the same
+ * count the contract prices the next hit from. A call with no winning
+ * cards left (higher than a king, lower than an ace, or every winning
+ * card already seen) can only push on a match or lose, so the table
+ * disables it.
+ */
+export function hiloStreakOddsFromMask(
+  dealtMask: bigint,
+  current: Card | undefined,
+): { higher: number; lower: number; match: number; left: number } {
+  const last = current ? ORDER[current.rank] : 0;
+  let higher = 0;
+  let lower = 0;
+  let match = 0;
+  let left = 0;
+  for (let c = 0; c < 52; c += 1) {
+    if ((dealtMask >> BigInt(c)) & 1n) continue;
+    left += 1;
+    const rank = c % 13;
+    if (rank > last) higher += 1;
+    else if (rank < last) lower += 1;
+    else match += 1;
+  }
+  return { higher, lower, match, left };
+}
+
+export function placeMines(count = 3) {
+  return shuffle(Array.from({ length: 25 }, (_, i) => i)).slice(0, count);
+}
+
+/**
+ * Cash-out multiplier after `safe` safe tiles with `mineCount` mines:
+ * fair odds × 0.95, kept exact (no rounding to 2dp), capped at 1,000×.
+ * mult = 0.95 × C(25, safe) / C(25 − mineCount, safe).
+ */
+export function mineMult(safe: number, mineCount = 3) {
   if (safe <= 0) return 0;
   let fair = 1;
-  for (let i = 0; i < safe; i++) fair *= (25 - i) / (22 - i);
-  return Math.floor(MINES_EDGE * fair * 100 + 0.5) / 100;
+  for (let i = 0; i < safe; i++) fair *= (25 - i) / (25 - mineCount - i);
+  return Math.min(MINES_MAX_MULT, MINES_EDGE * fair);
+}
+
+function choose(n: number, k: number): bigint {
+  if (k < 0 || k > n) return 0n;
+  const kk = Math.min(k, n - k);
+  let out = 1n;
+  for (let i = 0; i < kk; i++) out = (out * BigInt(n - i)) / BigInt(i + 1);
+  return out;
+}
+
+/**
+ * Exact cash-out in raw RISER units, as the house pays it:
+ * floor(stake × 95 × C(25, safe) / (100 × C(25 − mineCount, safe))),
+ * never more than 1,000× the stake.
+ */
+export function minePayoutRaw(stakeRaw: bigint, safe: number, mineCount = 3): bigint {
+  if (safe <= 0 || stakeRaw <= 0n) return 0n;
+  const exact = (stakeRaw * 95n * choose(25, safe)) / (100n * choose(25 - mineCount, safe));
+  const cap = stakeRaw * BigInt(MINES_MAX_MULT);
+  return exact > cap ? cap : exact;
+}
+
+/** Short multiplier for buttons and labels: 1.08×, 23.75×, 1,000×. */
+export function fmtMult(mult: number): string {
+  if (mult >= 100) return `${Math.round(mult).toLocaleString()}×`;
+  return `${mult.toFixed(2)}×`;
 }
 
 export function handTotal(cards: Card[]) {
@@ -312,7 +514,13 @@ export function dealerPlay(deck: Card[], dealer: Card[]) {
   return hand;
 }
 
-export function bjPayout(stake: number, player: Card[], dealer: Card[], doubled: boolean): Show {
+export function bjPayout(
+  stake: number,
+  player: Card[],
+  dealer: Card[],
+  doubled: boolean,
+  winMult: number = BLACKJACK_MULTS.win,
+): Show {
   const wager = doubled ? stake * 2 : stake;
   const you = handTotal(player).total;
   const house = handTotal(dealer).total;
@@ -321,8 +529,8 @@ export function bjPayout(stake: number, player: Card[], dealer: Card[], doubled:
   let returned = 0;
   if (you > 21) returned = 0;
   else if (youNatural && houseNatural) returned = wager;
-  else if (youNatural) returned = stake * 2.5;
-  else if (house > 21 || you > house) returned = wager * 2;
+  else if (youNatural) returned = stake * BLACKJACK_MULTS.natural;
+  else if (house > 21 || you > house) returned = wager * winMult;
   else if (you === house) returned = wager;
   const tone: Tone = returned === 0 ? "loss" : returned === wager ? "push" : "gain";
   return {
@@ -406,8 +614,8 @@ export function settleHoldemCards(stake: number, hole: Card[], board: Card[], de
   if (!qualifies(dealerCards)) {
     return {
       stake,
-      result: "Dealer has no pair of fours. Ante pays. Call comes back.",
-      payout: stake * 4,
+      result: "Dealer has no pair of fours. Ante returns 1.96×. Call comes back.",
+      payout: stake * HOLDEM_MULTS.noQualify,
       tone: "gain",
       cards: hole,
       dealer: dealerHole,
@@ -418,15 +626,15 @@ export function settleHoldemCards(stake: number, hole: Card[], board: Card[], de
     const royal = you >= 8 * 1e10 + 14 * 1e8;
     return {
       stake,
-      result: royal ? "Royal. Ante pays 100 to 1." : "You win",
-      payout: (royal ? stake * 101 : stake * 2) + stake * 4,
+      result: royal ? "Royal flush — 105× the ante." : "You win",
+      payout: stake * (royal ? HOLDEM_MULTS.royal : HOLDEM_MULTS.win),
       tone: "gain",
       cards: hole,
       dealer: dealerHole,
       board,
     };
   }
-  if (you === house) return { stake, result: "Push", payout: stake * 3, tone: "push", cards: hole, dealer: dealerHole, board };
+  if (you === house) return { stake, result: "Push", payout: stake * HOLDEM_MULTS.push, tone: "push", cards: hole, dealer: dealerHole, board };
   return { stake, result: "Dealer wins", payout: 0, tone: "loss", cards: hole, dealer: dealerHole, board };
 }
 
@@ -451,10 +659,10 @@ export function dealHeadsUp(stake: number): Show {
   const seatBest = bestHand([...seat, ...board]);
   if (hostBest === seatBest) return paid(stake, 1, "Split pot", { cards: host, other: seat, board });
   if (hostBest > seatBest) {
-    const payout = Math.round(stake * 2 * 0.98 * 100) / 100;
-    return { stake, result: "Host wins. Rake 2%.", payout, tone: "gain", cards: host, other: seat, board };
+    const payout = Math.round(stake * HEADS_UP_MULT * 100) / 100;
+    return { stake, result: "Host wins — 1.90× back.", payout, tone: "gain", cards: host, other: seat, board };
   }
-  return paid(stake, 0, "Seat wins. Rake 2%.", { cards: host, other: seat, board });
+  return paid(stake, 0, "Seat wins.", { cards: host, other: seat, board });
 }
 
 export function autoSeat(deck: Card[]) {
@@ -468,8 +676,8 @@ export function dealTwoSeat(stake: number): Show {
   const a = autoSeat(deck);
   const b = autoSeat(deck);
   const dealer = dealerPlay(deck, [draw(deck), draw(deck)]);
-  const one = bjPayout(stake, a, dealer, false);
-  const two = bjPayout(stake, b, dealer, false);
+  const one = bjPayout(stake, a, dealer, false, TWO_SEAT_MULTS.win);
+  const two = bjPayout(stake, b, dealer, false, TWO_SEAT_MULTS.win);
   const payout = Math.round((one.payout + two.payout) * 100) / 100;
   const tone: Tone = payout > stake * 2 ? "gain" : payout === 0 ? "loss" : payout === stake * 2 ? "push" : payout > stake ? "gain" : "loss";
   return {
@@ -486,7 +694,7 @@ export function dealTwoSeat(stake: number): Show {
 /**
  * Reproduce the settled round for one of the seven TON tables from
  * its beta, using the same draw order as the house contract:
- * dice two draws of 6, roulette one draw of 37, slots three draws of 6,
+ * dice two draws of 6, roulette one draw of 37, slots three draws of 20 stops,
  * plinko eight draws of 2, keno rejection draws of 40 until 10 are unique,
  * baccarat rejection draws of 52 in deal order, hilo two distinct draws of 52.
  */
@@ -515,7 +723,7 @@ export function applyChainPayout(show: Show, payout: number): Show {
 }
 
 /* ------------------------------------------------------------------ */
-/* v4 sessions: packed hands from sessionOf                             */
+/* Sessions: packed hands from sessionOf                             */
 /* Packed hand: count in bits 0..3, card i in 6 bits at 4 + 6*i.       */
 /* Card 0..51: rank = card % 13 (0 = ace), suit = card / 13.            */
 /* ------------------------------------------------------------------ */
@@ -565,7 +773,7 @@ export type SessionCards = {
  */
 export function applySessionStep(
   game: number,
-  before: SessionCards & { dealtMask: bigint; flags: number },
+  before: SessionCards & { dealtMask: bigint; flags: number; mineCount?: number },
   action: number,
   arg: number,
   beta: bigint,
@@ -603,9 +811,12 @@ export function applySessionStep(
   const isSplit = (before.flags & 2) !== 0;
 
   if (game === 7) {
-    // Mines pick: mine iff rand(beta, 0, 25 - safe) < 3.
+    // Mines pick: mine iff rand(beta, 0, 25 - safe) < mineCount.
+    // The mine count chosen at session start rides in sessionOf's
+    // mineCount (stack 21).
+    const mineCount = before.mineCount && before.mineCount > 0 ? before.mineCount : 3;
     const draw = rng(25 - before.safeCount);
-    if (draw >= 3) {
+    if (draw >= mineCount) {
       out.opened = [...out.opened, arg];
       out.safeCount += 1;
     }
@@ -664,6 +875,16 @@ export function applySessionStep(
       out.board = [...out.board, drawRemaining(), drawRemaining()];
       out.dealer = [drawRemaining(), drawRemaining()];
     }
+    return out;
+  }
+  if (game === 6) {
+    // Hi-Lo streak (StartSession game 6; Play game 6 is the blind
+    // call). On-chain cardsA holds only the current card — the deal
+    // card, then each Higher (10) / Lower (11) draw replaces it. For
+    // the settled display the drawn card is appended after the card
+    // it was called against. Cashout (6) draws nothing.
+    if (action === 0) out.cardsA = [drawRemaining()];
+    else if (action === 10 || action === 11) out.cardsA = [...out.cardsA, drawRemaining()];
     return out;
   }
   if (game === 10) {

@@ -9,6 +9,7 @@ import {
   GAME_IDS,
   HOUSE_ADDRESS,
   isSessionTable,
+  sessionGameId,
   NETWORK,
   OPCODES,
   OWNER_ADDRESS,
@@ -73,7 +74,7 @@ export type RoundVerification = {
   timedOut: boolean;
 };
 
-/** One active interactive session (games 7-11), read from sessionOf. Raw = smallest RISER units. */
+/** One active interactive session (games 6-11; hi-lo streak is game 6), read from sessionOf. Raw = smallest RISER units. */
 export type SessionState = {
   id: string;
   game: number;
@@ -94,6 +95,12 @@ export type SessionState = {
   flags: number;
   openedMask: string;
   safeCount: number;
+  /** Mine count from sessionOf (stack 21): 3/5/10/15/20/24 for mines, else 0. */
+  mineCount: number;
+  /** Hi-lo streak multiplier x1e18 from sessionOf (stack 22), as a decimal string; "0" for other games. */
+  hiloMultScaled: string;
+  /** Hi-lo streak hits so far from sessionOf (stack 23); matches do not count. */
+  hiloHits: number;
   playerSeed: string | null;
   lastBeta: string | null;
   lastReveal: string | null;
@@ -170,12 +177,12 @@ type FloorState = {
   deadPending: string | null;
   pendingRound: PendingRound | null;
   lastVerification: RoundVerification | null;
-  // v4 house figures (houseData fields 23-30)
+  // House figures (houseData fields 23-30)
   sessionCount: number | null;
   lockedTotal: string | null;
   totalWeighted: string | null;
   stakerUndistributed: string | null;
-  // v4 per-player state, always read from the house (never this device)
+  // Per-player state, always read from the house (never this device)
   session: SessionState | null;
   locks: LockRow[];
   faith: string | null;
@@ -202,7 +209,7 @@ type FloorState = {
   setKeeper: (keeper: string) => Promise<void>;
   timeoutSettle: (queryId: string) => Promise<void>;
   refreshV4: () => Promise<void>;
-  startSession: (table: TableId, stake: number) => Promise<boolean>;
+  startSession: (table: TableId, stake: number, arg?: number) => Promise<boolean>;
   sessionAction: (action: number, arg?: number) => Promise<boolean>;
   closeAbandoned: (player?: string) => Promise<boolean>;
   lockRiser: (amount: string, days: number, kind: "stake" | "pilgrimage") => Promise<boolean>;
@@ -481,6 +488,12 @@ export async function readSession(account: string): Promise<SessionState | null>
     flags: Number(ints[15]),
     openedMask: ints[16].toString(),
     safeCount: Number(ints[17]),
+    // v5 appends after lastReveal (stack 20): mineCount (21),
+    // hiloMultScaled (22, uint128, multiplier x1e18), hiloHits (23).
+    // An older house without them reads as 0 and mines falls back to 3.
+    mineCount: ints.length > 21 ? Number(ints[21]) : 0,
+    hiloMultScaled: ints.length > 22 ? ints[22].toString() : "0",
+    hiloHits: ints.length > 23 ? Number(ints[23]) : 0,
     playerSeed: hex(ints[18]),
     lastBeta: hex(ints[19]),
     lastReveal: hex(ints[20]),
@@ -895,7 +908,7 @@ export const useFloor = create<FloorState>((set, get) => ({
         next.nextReveals = Number(read.int());
         next.pendingCount = Number(read.int());
         read.int(); // headNonce
-        // v4 fields 23-30 (absent on an older house: keep nulls then).
+        // Fields 23-30 (absent on an older house: keep nulls then).
         try {
           next.sessionCount = Number(read.int());
           next.lockedTotal = formatUnits(read.int());
@@ -1213,7 +1226,7 @@ export const useFloor = create<FloorState>((set, get) => ({
     if (Object.keys(next).length) set(next);
   },
 
-  startSession: async (table, stake) => {
+  startSession: async (table, stake, arg = 0) => {
     const account = get().account;
     const house = houseAddress();
     if (!account || !house || !isSessionTable(table)) {
@@ -1240,11 +1253,20 @@ export const useFloor = create<FloorState>((set, get) => ({
     }
     // The bank must cover this hand's maximum payout on top of what is
     // already set aside, or the house will refuse the hand.
-    const reserveMultiple =
-      table === "mines" ? 2231n : table === "holdem" ? 105n : table === "heads-up" ? 2n : 5n;
+    // Maximum payout per stake, x100, exactly as the contract reserves
+    // it: mines cap 1,000x — except 24 mines, whose only safe tile pays
+    // 23.75x, so it reserves 23.75x — hi-lo streak cap 20x, casino
+    // hold'em royal 105x, heads-up win 1.90x, blackjack/two-seat 5x.
+    const reserveX100 =
+      table === "mines" ? (arg === 24 ? 2_375n : 100_000n)
+      : table === "hilo" ? 2_000n
+      : table === "holdem" ? 10_500n
+      : table === "heads-up" ? 190n
+      : 500n;
     const bankUnits = get().bank != null ? parseUnits(get().bank as string) : null;
     const reservedUnits = get().reserved != null ? parseUnits(get().reserved as string) : null;
-    if (bankUnits != null && reservedUnits != null && bankUnits + escrow < reservedUnits + stakeUnits * reserveMultiple) {
+    const maxPayout = (stakeUnits * reserveX100) / 100n;
+    if (bankUnits != null && reservedUnits != null && bankUnits + escrow < reservedUnits + maxPayout) {
       set({
         notice: {
           tone: "err",
@@ -1261,7 +1283,7 @@ export const useFloor = create<FloorState>((set, get) => ({
       step: table === "mines" ? 0 : 1,
       action: ACTION.Deal,
       arg: 0,
-      game: GAME_IDS[table],
+      game: sessionGameId(table),
       seed: uint256Hex(seed),
       commitmentBefore,
     };
@@ -1271,7 +1293,7 @@ export const useFloor = create<FloorState>((set, get) => ({
       get, set,
       `Start this hand on TON. ${formatUnits(escrow)} RISER leaves your vault${table === "holdem" ? " as the ante" : ""}. 0.005 GRAM network fee, unused part returned. Every next move is its own wallet confirmation.`,
       SESSION_ATTACH,
-      beginCell().storeUint(OPCODES.StartSession, 32).storeUint(GAME_IDS[table], 8).storeCoins(stakeUnits).storeUint(seed, 256).endCell(),
+      beginCell().storeUint(OPCODES.StartSession, 32).storeUint(sessionGameId(table), 8).storeCoins(stakeUnits).storeUint(seed, 256).storeUint(arg, 16).endCell(),
       { sleepMs: 1500 },
     );
     if (sent) await get().refreshV4();
@@ -1343,7 +1365,7 @@ export const useFloor = create<FloorState>((set, get) => ({
     }
     const sent = await houseMessage(
       get, set,
-      "Close this hand as abandoned. The hour to move has passed: mines pays its cash-out value, other hands forfeit the wager.",
+      "Close this hand as abandoned. The hour to move has passed: mines and a hi-lo streak with a hit pay their cash-out value; other hands, and a streak with no hit yet, forfeit the wager.",
       "0.05",
       beginCell().storeUint(OPCODES.CloseAbandoned, 32).storeAddress(who).endCell(),
       { sleepMs: 2000 },

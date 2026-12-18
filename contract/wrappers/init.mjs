@@ -1,6 +1,7 @@
 import { beginCell } from '@ton/core';
 
-// Initial HouseStorage cell (v4). Layout MUST match
+// Initial HouseStorage cell (v5; layout unchanged from v4 — v5
+// session state lives in session cells, not init data). Layout MUST match
 // contracts/CovenantHouse.tolk:
 //   root:     owner, keeper, ^Config, ^Counters, ^Maps, ^Chain
 //             keeper defaults to owner at deploy (SetKeeper to change).

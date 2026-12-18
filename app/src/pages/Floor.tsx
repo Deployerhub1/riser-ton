@@ -18,74 +18,74 @@ const ON_TON = new Set(["roulette", "dice", "slots", "plinko", "keno", "baccarat
 const META: Record<TableId, { sub: string; badge: string; chips: string[]; cta: string }> = {
   roulette: {
     sub: "The wheel, 0 to 36",
-    badge: "36× straight",
-    chips: ["36× straight", "2× outside", "3× dozen"],
+    badge: "35× straight",
+    chips: ["35× straight", "1.95× outside", "2.93× dozen or column"],
     cta: "Spin the wheel",
   },
   dice: {
     sub: "Two dice, one call",
-    badge: "5.76× seven",
-    chips: ["2.30× under / over", "5.76× exact seven", "Exact sum pays more"],
+    badge: "5.70× seven",
+    chips: ["2.28× under / over", "5.70× exact seven", "Exact sum returns more"],
     cta: "Cast the dice",
   },
   slots: {
     sub: "Three reels",
-    badge: "25× triple 7",
-    chips: ["25× three 7s", "10× three BARs", "1.5× any pair"],
+    badge: "60× triple 7",
+    chips: ["60× three 7s", "15× three BARs", "1.5× any pair"],
     cta: "Pull the lever",
   },
   plinko: {
     sub: "Eight even steps",
-    badge: "Edge pays most",
-    chips: ["Low board", "Medium board", "High board"],
+    badge: "Edge returns most",
+    chips: ["Low · edge 5.37×", "Medium · edge 20.17×", "High · edge 27.81×"],
     cta: "Drop the ball",
   },
   keno: {
     sub: "Pick from 40, draw 10",
-    badge: "Full card pays by picks",
-    chips: ["Pick 1–10", "3.8× to 2,000× full card", "10,000 cap"],
+    badge: "Partial hits pay too",
+    chips: ["Pick 1–10", "Partial hits pay", "Up to 10,000×"],
     cta: "Pick your numbers",
   },
   baccarat: {
     sub: "Player, banker, tie",
-    badge: "9× tie",
-    chips: ["2× player", "1.95× banker", "9× tie"],
+    badge: "10.10× tie",
+    chips: ["1.91× player", "1.86× banker", "10.10× tie"],
     cta: "Deal the cards",
   },
   hilo: {
     sub: "Higher or lower",
-    badge: "1.9× a hit",
-    chips: ["One blind call", "1.9× a hit", "Same rank pushes"],
+    badge: "Streak to 20×",
+    chips: ["Streak — cash out any hit", "Up to 20×", "Or one blind call at 1.9×"],
     cta: "Make the call",
   },
   mines: {
-    sub: "25 tiles, 3 mines",
+    sub: "25 tiles, you choose the mines",
     badge: "Cash out safe",
-    chips: ["25 tiles", "3 mines", "Cash out up to 2,231×"],
+    chips: ["25 tiles", "3 to 24 mines", "Cash out up to 1,000×"],
     cta: "Walk the field",
   },
   blackjack: {
     sub: "Beat the dealer to 21",
     badge: "3:2 natural",
-    chips: ["3:2 natural", "Dealer stands 17", "Double · Split"],
+    chips: ["Win returns 1.88×", "3:2 natural", "Double · Split"],
     cta: "Take a seat",
   },
   holdem: {
     sub: "Ante, flop, call or fold",
-    badge: "100:1 royal",
-    chips: ["Call = 2× ante", "100:1 royal", "5,000 ante cap"],
+    badge: "Royal 105× ante",
+    chips: ["Call = 2× ante", "Royal returns 105× ante", "5,000 ante cap"],
     cta: "Post the ante",
   },
   "heads-up": {
     sub: "You against the house seat",
-    badge: "1.96× a win",
-    chips: ["20 – 50,000 stake", "Call or fold each street", "2% rake on a win"],
+    badge: "1.90× a win",
+    chips: ["20 – 50,000 stake", "Call or fold each street", "Win returns 1.90×"],
     cta: "Take on the seat",
   },
   "two-seat": {
     sub: "You play both seats",
     badge: "Two seats",
-    chips: ["Same wager both seats", "Hit or stand each seat"],
+    chips: ["Same wager both seats", "Win returns 1.93×", "3:2 natural"],
     cta: "Fill both seats",
   },
 };
@@ -182,7 +182,8 @@ export function Floor() {
           <p className="section-note">
             Every table settles through the fairness chain once the house, token and chain are
             live. Until then rounds are clearly labelled previews and no RISER moves. Interactive
-            hands sign each move in your wallet.
+            hands sign each move in your wallet. Every table returns about 95% over the long run
+            — roughly a 5% house edge.
           </p>
         </div>
 
@@ -222,6 +223,7 @@ export function Floor() {
                       <span className="pay-chip range">
                         {table.min} – {table.max} RISER
                       </span>
+                      <span className="pay-chip">About 95% back long-run</span>
                     </div>
                     <span className={onTon ? "game-cta" : "game-cta device"}>
                       {meta.cta} <span aria-hidden="true">→</span>

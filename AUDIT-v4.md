@@ -660,3 +660,117 @@ token-correction window + config guardrails; vault deposit/withdraw;
 7 single-shot game settlements (math port faithful — paytable fixes above are
 policy changes, not port bugs); keeper rotation/health/encrypted chain store;
 preview labelling in app; owner-only House page with public site.
+
+---
+
+## 10. v5 addendum (2026-12-18) — RTP retune + frontend alignment
+
+v5 = v4 (sessions, locks, pilgrimage + faith, staker-pot
+distribution, tithe, holy lottery, hash chain, vault/bank, loss
+split) with the RTP retune in `RTP-v5-spec.md`: every bet/table
+prices at 94.5–95.5% RTP (gross return per total wagered), asserted
+by `contract/scripts/rtp-v5.mjs` and `contract/tests/rtp-v5.test.mjs`.
+Contract: code hash
+`A83A1BE8CC3B264B076D7C67F2DCB8ECF5D451EE7BD5EF977D1D0564F7E2A142`,
+sandbox tests 61/61. Predicted testnet house (owner=keeper
+0QCV3K0pACeXF2KtrPRxVJ21ZHG2-zrCHWr51WpFdOZI7jK3):
+`0QAQJAMFGdyNHjrHrvwrw5uRae9IrOR3gdnYn8duTeHFiKhQ` — not yet
+deployed. Env change for the app deploy:
+`VITE_HOUSE_ADDRESS=0QAQJAMFGdyNHjrHrvwrw5uRae9IrOR3gdnYn8duTeHFiKhQ`.
+The v5 code BOC/hash is embedded in `app/src/lib/deploy-house.ts`
+via `node app/scripts/embed-house.mjs`, and the frontend's
+predicted-address derivation was checked to equal the address above
+for that owner. v4 predicted house
+0QCWoF5pHxSAxqIK0ciqD7IK1YJU1ZFicMq853RIJt_OgbIc is superseded
+before deploy, like v3 before it.
+
+Interface truth (contract + `contract/wrappers/opcodes.ts`), and the
+frontend alignment to it:
+
+- Hi-lo streak is StartSession **game 6** (not 12); Play game 6 is
+  the single blind call. Actions Higher=10, Lower=11, Cashout=6.
+  On-chain `cardsA` holds only the current card.
+- `sessionOf` appends `mineCount:uint8` (stack 21),
+  `hiloMultScaled:uint128` (22, M x1e18), `hiloHits:uint8` (23)
+  after `lastReveal` (20). The frontend parses all three and prices
+  a live streak (hits, cash-out, next-call multiplier, remaining-card
+  odds from `dealtMask`) from the chain values, not a rebuilt card
+  history.
+- StartSession optional trailing `arg:uint16` is the mines count
+  (3/5/10/15/20/24; 0/absent = 3); a nonzero arg on any other game
+  reverts (error 109). The frontend always sends the trailing arg —
+  the chosen count for mines, 0 for every other game.
+- Roulette columns are choice 44/45/46 (pocket % 3 == 1/2/0, zero
+  loses, 2.93x); slots are 20-stop weighted reels (STARx5 CHYx4
+  BELLx4 GEMx3 BARx2 7x2, triples 4/6/8/10/15/60x, pair 1.5x); keno
+  pays the partial-hit tiers capped at 10,000x. Frontend tables and
+  encodings verified against the contract; no change needed.
+- Mines pick: `draw = rand(beta, 0, 25 - safeCount)`, mine iff
+  `draw < mineCount`; cash-out is the exact rational
+  `floor(stake * 95 * C(25,safe) / (100 * C(25-m,safe)))`, capped
+  1,000x, auto-cash on the last safe tile or at the cap. Reserve is
+  1,000x except 24 mines at **23.75x** (its only step); the frontend
+  reserve pre-check and bank-cover copy now use 23.75x for 24 mines.
+- Abandoned close (`CloseAbandoned`, after the 3600s player
+  deadline): mines pays its accrued cash-out; a hi-lo streak pays
+  its cash-out only with >=1 hit (0 hits forfeits); other games
+  forfeit the wager (loss split). Frontend copy/labels match.
+- Impossible hi-lo call (higher than a king, lower than an ace, or
+  every winning card already seen): the contract does not revert —
+  the draw can only match (push-continue) or miss (stake lost). The
+  frontend disables a call with no winning cards left, in preview
+  and live.
+- Keeper interface unchanged: one FIFO pending queue, kinds
+  0 single / 1 session / 2 lottery, `Reveal {queryId, reveal}` for
+  the oldest entry, one link each. Hi-lo streak and mines steps are
+  kind 1 like every other session step; `pendingOf` layout is
+  unchanged. No keeper edits were needed (its comments still say
+  "v4 / games 7-11"; behaviour is kind-agnostic).
+
+### RTP: v4 vs JUI vs v5
+
+From `RTP-v5-spec.md` (master table). Every v5 row is inside
+94.5–95.5% on its stated method.
+
+| Table / bet | v4 RTP | JUI | v5 final paytable | v5 RTP | Max payout × | Notes |
+|---|---|---|---|---|---|---|
+| Dice under/over 7 | 95.83% (2.30×) | 2.28× → 95.00% | **2.28×** [228] | **95.00%** | 2.28 | JUI adopted |
+| Dice exact 7 | 96.00% (5.76×) | 5.7× → 95.00% | **5.70×** [570] | **95.00%** | 5.70 | JUI adopted |
+| Dice exact 2/12 (ways 1) | 96.00% (34.56×) | 34× → 94.44% | **34.20×** [3420] | **95.00%** | 34.20 | exact = 34.2/ways |
+| Dice exact 3/11 (ways 2) | 96.00% (17.28×) | 17× → 94.44% | **17.10×** [1710] | **95.00%** | 17.10 | 3420/ways x100 is always integer |
+| Dice exact 4/10 (ways 3) | 96.00% (11.52×) | 11.33× → 94.44% | **11.40×** [1140] | **95.00%** | 11.40 | |
+| Dice exact 5/9 (ways 4) | 96.00% (8.64×) | 8.5× → 94.44% | **8.55×** [855] | **95.00%** | 8.55 | |
+| Dice exact 6/8 (ways 5) | 95.97% (6.91× paid) | 6.8× → 94.44% | **6.84×** [684] | **95.00%** | 6.84 | JUI scaled-34 is below band; 34.2 fixes it |
+| Roulette straight | 97.30% (36×) | 35× → 94.59% | **35×** [3500] | **94.59%** | 35 | JUI adopted |
+| Roulette red/black/even/odd | 97.30% (2×) | 1.9× → 92.43% | **1.95×** [195] | **94.86%** | 1.95 | JUI below band |
+| Roulette dozen | 97.30% (3×) | 2.8× → 90.81% | **2.93×** [293] | **95.03%** | 2.93 | JUI below band |
+| Roulette column (new bet) | n/a | 2.8× → 90.81% | **2.93×** [293] | **95.03%** | 2.93 | same 12 pockets as dozen |
+| Slots (single bet) | 85.19% | pair 1.5, triples 4/6/8/10+jackpot, weights unknown | 20-stop strip weights STAR5 CHY4 BELL4 GEM3 BAR2 7:2; triples **4/6/8/10/15/60**; any pair **1.5×** | **94.93%** | 60 | §4.3; hit freq 48.1% |
+| Plinko low (8 rows) | 98.98% | — | [5.37, 2.02, 1.06, 0.96, 0.48, 0.96, 1.06, 2.02, 5.37] | **95.13%** | 5.37 | v4 shape ×0.9597, x100-rounded |
+| Plinko medium | 98.91% | [20.4,3.4,1.7,.34,.25,.34,1.7,3.4,20.4] → 96.09% | [20.17, 3.36, 1.68, 0.34, 0.25, 0.34, 1.68, 3.36, 20.17] | **95.22%** | 20.17 | JUI shape ×0.9887 replaces v4 medium |
+| Plinko high | 99.06% | — | [27.81, 3.84, 1.44, 0.29, 0.19, 0.29, 1.44, 3.84, 27.81] | **95.11%** | 27.81 | v4 shape ×0.9590 |
+| Keno pick 1 | 95.00% (full 3.8×) | 1 hit 2.8× → 70.00% | 1 hit **3.80×** [380] | **95.00%** | 3.8 | JUI ×1.36 |
+| Keno pick 2 | 92.31% (full 16×) | 2 hits 6× → 34.62% | 1 hit **0.30×**, 2 hits **14.50×** | **95.19%** | 14.5 | partial tier added |
+| Keno pick 3 | 94.74% (full 78×) | 2:1, 3:25 → 44.03% | 2:**2.15×**, 3:**54×** | **94.96%** | 54 | JUI shape ×2.16 |
+| Keno pick 4 | 91.91% (full 400×) | 2:.5, 3:3, 4:60 → 36.31% | 2:**1.30×**, 3:**7.85×**, 4:**157×** | **94.84%** | 157 | ×2.62 |
+| Keno pick 5 | 93.98% (full 2,454×) | 3:1, 4:9, 5:80 → 19.61% | 3:**4.85×**, 4:**43.50×**, 5:**388×** | **94.98%** | 388 | ×4.84 |
+| Keno pick 6 | 93.99% (full 17,180×) | 3:.5, 4:2, 5:50, 6:200 → 22.05% | 3:**2.15×**, 4:**8.60×**, 5:**215×**, 6:**862×** | **94.82%** | 862 | ×4.31 |
+| Keno pick 7 | 93.97% (full 146,000×) | 3:.3, 4:1, 5:8, 6:70, 7:500 → 17.26% | 3:**1.65×**, 4:**5.50×**, 5:**44×**, 6:**385×**, 7:**2,750×** | **94.91%** | 2,750 | ×5.51 |
+| Keno pick 8 | 93.97% (full 1,606,000×) | 4:1, 5:5, 6:30, 7:300, 8:1000 → 19.16% | 4:**4.95×**, 5:**24.80×**, 6:**149×**, 7:**1,487×**, 8:**4,958×** | **94.99%** | 4,958 | ×4.96 |
+| Keno pick 9 | 93.99% (full 25,700,000×) | 5:5, 6:25, 7:150, 8:1000, 9:5000 → 23.80% | 5:**20×**, 6:**100×**, 7:**599×**, 8:**3,992×**, 9:**10,000×** | **95.14%** | 10,000 | ×3.99, top capped |
+| Keno pick 10 | 94.00% (full 796,800,000×) | 5:2, 6:10, 7:50, 8:250, 9:2500, 10:10000 → 18.80% | 5:**10.10×**, 6:**50.50×**, 7:**253×**, 8:**1,263×**, 9:**10,000×**, 10:**10,000×** | **94.89%** | 10,000 | ×5.05, 9/10-hit capped |
+| Baccarat Player | 98.71% (2×) | 1.90× → 94.25% | **1.91×** [191], push on tie | **94.69%** | 1.91 | exact P(P)=44.676% |
+| Baccarat Banker | 98.99% (1.95×) | 1.85× → 94.39% | **1.86×** [186], push on tie | **94.85%** | 1.86 | exact P(B)=45.962% |
+| Baccarat Tie | 84.25% (9×) | 8× → 74.89% | **10.10×** [1010] | **94.55%** | 10.10 | exact P(T)=9.362% |
+| Hi-Lo single blind call | 95.29% (hit 1.9×, match push) | — | keep **1.90×** [190], match push | **95.29%** | 1.90 | already in band |
+| Hi-Lo streak (new) | n/a (copy promised, not built) | — | M₀=0.95; step ×(remaining−match)/winning; match push-continue; cap **20×** | **95.00%** any cash-out ≤ cap | 20 | §4.7 |
+| Mines 3 (25 tiles) | 96.80–97.15% by cash-out (edge 0.97, x100) | first-step ~96% (×1.0909) | edge factor **0.95**, exact rational, cap 1,000×; first step 1.0795× | **95.00%** any cash-out | 1,000 (uncapped 2,185) | §4.8 |
+| Mines 5 | n/a | first-step ~96% (×1.20) | 0.95 formula; first step 1.1875× | **95.00%** | 1,000 (uncapped 50,473.5) | |
+| Mines 10 | n/a | first-step ~96% (×1.60) | 0.95 formula; first step 1.5833× | **95.00%** | 1,000 (uncapped 3,105,322) | |
+| Mines 15 | n/a | first-step ~96% (×2.40) | 0.95 formula; first step 2.3750× | **95.00%** | 1,000 (uncapped 3,105,322) | |
+| Mines 20 | n/a | first-step ~96% (×4.80) | 0.95 formula; first step 4.7500× | **95.00%** | 1,000 (uncapped 50,473.5) | |
+| Mines 24 | n/a | first-step ~96% (×24.00) | 0.95 formula; only step 23.7500× | **95.00%** | 23.75 | 1 safe tile |
+| Blackjack solo | **100.20%** MC (99.71% inf-deck DP) | solo win2.00/BJ2.50 = v4; live 1.85/2.25 → 92.92% MC | win **1.88×** per unit wagered [188], natural **2.50×**, push returns wager | **95.29%** MC (94.90% inf-deck); profit −5.03%/initial | 5.00 (split naturals) | §4.9 |
+| Two-seat blackjack | 98.02% MC (97.94% inf-deck) | live 1.85/2.25 → 91.01% MC | win **1.93×** per seat wager [193], natural **2.50×** | **95.30%** MC (95.23% inf-deck); profit −4.70%/seat | 5.00 per seat-stake | §4.12 |
+| Casino Hold'em | 95.87% MC, call 81.4%, profit −10.84%/ante | — | ante win **1.96×**; no-qualify gross **3.96×**/ante, qualify+win **5.96×**, push 3×, royal 105× | **95.12%** MC, call 80.7%, profit −12.75%/ante | 105 | §4.10 |
+| Heads-up Hold'em | 98.08% MC (win 1.96×, 2% rake) | — | win **1.90×** [190] (5% rake), tie 1× | **95.20%** MC | 1.90 | never-fold optimal, §4.11 |

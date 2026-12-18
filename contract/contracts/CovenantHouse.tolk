@@ -1,6 +1,21 @@
 tolk 1.5
 
-// CovenantHouse v4 — Covenant Floor (Riser) on TON.
+// CovenantHouse v5 — Covenant Floor (Riser) on TON.
+//
+// v5 = v4 with the RTP retune in ../../RTP-v5-spec.md (94.5-95.5% RTP
+// per bet/table; companion math/assertions in scripts/rtp-v5.mjs):
+// every paytable below is the spec's v5 table, roulette gains column
+// bets (choice 44..46), slots move to 20-stop weighted reels, keno
+// pays partial-hit tiers capped at 10,000x, mines takes a variable
+// mine count (3/5/10/15/20/24, StartSession trailing arg) at a 0.95
+// exact-rational edge capped/reserved at 1,000x, and hi-lo gains a
+// streak session (StartSession game 6; the single blind call stays as
+// Play game 6) with edge taken once (M0=0.95), match push-continue,
+// cashout after >=1 hit and a 20x cap/reserve. Blackjack win pays
+// 1.88x per unit wagered solo / 1.93x two-seat (natural stays 2.5x),
+// Casino Hold'em ante win 1.96x (3.96/5.96/push 3/royal 105 per ante),
+// heads-up win 1.90x. Max multiples/reserves follow the spec, so the
+// keeper-timeout liability is bounded by the same caps.
 //
 // v4 = v3 (7 single-shot tables, hash chain, vault/bank, loss split)
 // PLUS everything that was preview/localStorage theatre in the app,
@@ -174,6 +189,9 @@ const ACT_CASHOUT: int = 6;   // mines
 const ACT_FOLD:    int = 7;   // hold'em / heads-up
 const ACT_CALL:    int = 8;   // hold'em call 2x ante; heads-up continue
 const ACT_CHECK:   int = 9;   // heads-up continue (same effect as call)
+const ACT_HIGHER:  int = 10;  // hi-lo streak: call higher
+const ACT_LOWER:   int = 11;  // hi-lo streak: call lower
+// ACT_CASHOUT (6) is shared: mines (>=1 safe) and hi-lo streak (>=1 hit).
 
 // Pending-queue entry kinds
 const KIND_SINGLE:  int = 0;
@@ -219,13 +237,16 @@ struct (0x5249530C) SetKeeper           { keeper: address }
 struct (0x5249530D) FlushDead           { } // owner: send accrued deadPending to dead wallet now
 // --- v4 ---
 struct (0x5249530E) StartSession {
-    game:       uint8       // 7 mines, 8 blackjack, 9 hold'em, 10 heads-up, 11 two-seat
+    game:       uint8       // 6 hi-lo streak, 7 mines, 8 blackjack, 9 hold'em,
+                            // 10 heads-up, 11 two-seat
     stake:      coins       // per-seat stake (two-seat escrows 2x; hold'em = ante)
     playerSeed: uint256     // fresh seed for the deal step
+    // optional trailing arg:uint16 — mines mine count 3/5/10/15/20/24
+    // (absent or 0 = 3, the v4 default); must be 0/absent for other games.
 } // attach >= 0.005 TON
 struct (0x5249530F) SessionAction {
     action:     uint8       // ACT_* above
-    arg:        uint16      // mines tile, else 0
+    arg:        uint16      // mines tile, else 0 (hi-lo direction is the action)
     playerSeed: uint256     // fresh seed for this step (mixes into beta)
 } // attach >= 0.005 TON
 struct (0x52495310) CloseAbandoned      { player: address } // anyone, after player deadline
@@ -287,7 +308,7 @@ struct Last {
     stake:    coins
     payout:   coins
     multX100: uint64        // on timeout: effective maxPayout*100/stake
-                            // (uint64: keno 10-pick full card is 79,680,000,000)
+                            // (uint64: session timeouts reach 100,000)
     timedOut: bool
 }
 
@@ -340,6 +361,13 @@ struct SessionExtra {
     openedMask: uint32      // mines: bit t set = tile t opened safe
     safeCount:  uint8       // mines safe picks so far
 }
+// v5 session state that does not fit SessionExtra's cell.
+struct SessionExtra2 {
+    mineCount:      uint8       // mines: 3/5/10/15/20/24, else 0
+    hiloMultScaled: uint128     // hi-lo streak cumulative multiplier x1e18
+                                // (starts 0.95e18; 0 for other games)
+    hiloHits:       uint8       // hi-lo streak hits so far (matches don't count)
+}
 struct SessionProof {
     playerSeed: uint256     // seed of the most recent step
     lastBeta:   uint256     // beta of most recent reveal (0 if none)
@@ -357,6 +385,7 @@ struct Session {
     pendingQueryId: uint64  // queued reveal nonce (PHASE_REVEAL), else 0
     extra:        Cell<SessionExtra>
     proof:        Cell<SessionProof>
+    extra2:       Cell<SessionExtra2>   // v5: mine count / hi-lo streak state
 }
 struct Lock {
     owner:      address
@@ -580,7 +609,7 @@ fun popcount(x: int): int {
     return c;
 }
 
-// ===== Multipliers (x100), mirroring Riser-original play.ts / tables.ts =====
+// ===== Multipliers (x100), RTP-v5-spec paytables (94.5-95.5% RTP) =====
 fun diceWays(sum: int): int {
     // ways to make sum 2..12 with two dice
     if (sum == 2 || sum == 12) { return 1; }
@@ -592,55 +621,109 @@ fun diceWays(sum: int): int {
     return 0;
 }
 
-// Keno full-card multiplier x100 by pick count (choice 1..10). Only a
-// full card pays; partial hits pay 0. Per-pick table replaces the old
-// flat 80x (2000% RTP at 1 pick): RTP = P(full) * mult, with
-// P(full|n) = C(40-n,10-n)/C(40,10) — 95.00% / 92.31% / 94.74% /
-// 91.91% / 93.98% / 93.99% / 93.97% / 93.97% / 93.99% / 94.00% for
-// n = 1..10. There is NO payout cap (the old 10,000-token cap bound
-// even a 1-pick max-stake win and destroyed picks >= 6 RTP): payout =
-// stake * mult exactly, reserved = stake * mult exactly, and the
-// bank-cover check at Play (bank + stake >= reserved + maxPay) is what
-// protects the house — a play the bank cannot fully cover is rejected.
-// The 10,000-token stake cap (KENO_MAX_STAKE) stays.
-fun kenoMultX100(pickCount: int): int {
-    if (pickCount == 1) { return 380; }           // 3.8x
-    if (pickCount == 2) { return 1600; }          // 16x
-    if (pickCount == 3) { return 7800; }          // 78x
-    if (pickCount == 4) { return 40000; }         // 400x
-    if (pickCount == 5) { return 245400; }        // 2,454x (~93.98% RTP)
-    if (pickCount == 6) { return 1718000; }       // 17,180x
-    if (pickCount == 7) { return 14600000; }      // 146,000x
-    if (pickCount == 8) { return 160600000; }     // 1,606,000x
-    if (pickCount == 9) { return 2570000000; }    // 25,700,000x
-    return 79680000000;                           // 10 picks: 796,800,000x
+// Keno partial-hit paytable x100 (RTP-v5-spec §4.5): pick n of 40,
+// draw 10; kenoMultX100(n, hits) is the gross multiplier for exactly
+// `hits` hits (0 = no tier). JUI shape scaled to ~95% RTP per pick
+// count (94.82-95.19%), every tier capped at 10,000x. There is NO
+// absolute payout cap: payout = stake * mult exactly, reserved =
+// stake * maxMult exactly (the top tier; tiers are non-decreasing in
+// hits), and the bank-cover check at Play (bank + stake >= reserved
+// + maxPay) protects the house — effective max stake is
+// min(KENO_MAX_STAKE, (bank - reserved) / (maxMult - 1)), e.g. at
+// 1,000,000 available a 9/10-pick caps at 100 tokens. The 10,000-token
+// stake cap (KENO_MAX_STAKE) stays, per spec §5.
+fun kenoMultX100(pickCount: int, hits: int): int {
+    if (pickCount == 1) { if (hits == 1) { return 380; } return 0; }
+    if (pickCount == 2) {
+        if (hits == 1) { return 30; }
+        if (hits == 2) { return 1450; }
+        return 0;
+    }
+    if (pickCount == 3) {
+        if (hits == 2) { return 215; }
+        if (hits == 3) { return 5400; }
+        return 0;
+    }
+    if (pickCount == 4) {
+        if (hits == 2) { return 130; }
+        if (hits == 3) { return 785; }
+        if (hits == 4) { return 15700; }
+        return 0;
+    }
+    if (pickCount == 5) {
+        if (hits == 3) { return 485; }
+        if (hits == 4) { return 4350; }
+        if (hits == 5) { return 38800; }
+        return 0;
+    }
+    if (pickCount == 6) {
+        if (hits == 3) { return 215; }
+        if (hits == 4) { return 860; }
+        if (hits == 5) { return 21500; }
+        if (hits == 6) { return 86200; }
+        return 0;
+    }
+    if (pickCount == 7) {
+        if (hits == 3) { return 165; }
+        if (hits == 4) { return 550; }
+        if (hits == 5) { return 4400; }
+        if (hits == 6) { return 38500; }
+        if (hits == 7) { return 275000; }
+        return 0;
+    }
+    if (pickCount == 8) {
+        if (hits == 4) { return 495; }
+        if (hits == 5) { return 2480; }
+        if (hits == 6) { return 14900; }
+        if (hits == 7) { return 148700; }
+        if (hits == 8) { return 495800; }
+        return 0;
+    }
+    if (pickCount == 9) {
+        if (hits == 5) { return 2000; }
+        if (hits == 6) { return 10000; }
+        if (hits == 7) { return 59900; }
+        if (hits == 8) { return 399200; }
+        if (hits == 9) { return 1000000; }        // 10,000x cap
+        return 0;
+    }
+    // pickCount == 10
+    if (hits == 5) { return 1010; }
+    if (hits == 6) { return 5050; }
+    if (hits == 7) { return 25300; }
+    if (hits == 8) { return 126300; }
+    if (hits == 9 || hits == 10) { return 1000000; } // 10,000x cap
+    return 0;
 }
 
+// Max gross multiplier x100 per single-shot bet = reserve multiple =
+// keeper-timeout liability multiple (spec §5).
 fun maxMultX100(game: int, choice: int): int {
     if (game == GAME_DICE) {
-        if (choice == 0 || choice == 1) { return 230; }   // under/over 7
-        if (choice == 2) { return 576; }                  // exact 7
-        // choice 3..13 = exact sum (choice - 1), 36x at 96% / ways
-        return 3456 / diceWays(choice - 1);
+        if (choice == 0 || choice == 1) { return 228; }   // under/over 7: 2.28x
+        if (choice == 2) { return 570; }                  // exact 7: 5.70x
+        // choice 3..13 = exact sum (choice - 1): 34.2/ways (95.00% RTP;
+        // 3420/ways is an integer x100 value for every ways 1..6)
+        return 3420 / diceWays(choice - 1);
     }
     if (game == GAME_ROULETTE) {
-        if (choice <= 36) { return 3600; }                // straight
-        if (choice <= 40) { return 200; }                 // red/black/even/odd
-        return 300;                                       // dozens
+        if (choice <= 36) { return 3500; }                // straight 35x
+        if (choice <= 40) { return 195; }                 // red/black/even/odd 1.95x
+        return 293;                                       // dozens + columns 2.93x
     }
-    if (game == GAME_SLOTS)    { return 2500; }           // triple 7
+    if (game == GAME_SLOTS)    { return 6000; }           // triple 7 jackpot 60x
     if (game == GAME_PLINKO) {
-        if (choice == 0) { return 560; }                  // low edge
-        if (choice == 1) { return 1300; }                 // medium edge
-        return 2900;                                      // high edge
+        if (choice == 0) { return 537; }                  // low edge 5.37x
+        if (choice == 1) { return 2017; }                 // medium edge 20.17x
+        return 2781;                                      // high edge 27.81x
     }
-    if (game == GAME_KENO)     { return kenoMultX100(choice); } // full card, uncapped
+    if (game == GAME_KENO)     { return kenoMultX100(choice, choice); } // top tier, <=10,000x
     if (game == GAME_BACCARAT) {
-        if (choice == 2) { return 900; }                  // tie 9x
-        if (choice == 1) { return 195; }                  // banker 1.95x (5% commission)
-        return 200;                                       // player 2x
+        if (choice == 2) { return 1010; }                 // tie 10.10x
+        if (choice == 1) { return 186; }                  // banker 1.86x
+        return 191;                                       // player 1.91x
     }
-    return 190;                                           // hilo hit
+    return 190;                                           // hilo single-call hit 1.90x
 }
 
 fun maxPayout(game: int, choice: int, stake: coins): coins {
@@ -650,7 +733,7 @@ fun maxPayout(game: int, choice: int, stake: coins): coins {
 
 fun validChoice(game: int, choice: int, picks: int): bool {
     if (game == GAME_DICE)     { return choice <= 13; }
-    if (game == GAME_ROULETTE) { return choice <= 43; }
+    if (game == GAME_ROULETTE) { return choice <= 46; } // +44/45/46 columns (v5)
     if (game == GAME_SLOTS)    { return choice == 0; }
     if (game == GAME_PLINKO)   { return choice <= 2; }
     if (game == GAME_KENO) {
@@ -676,27 +759,49 @@ fun isRed(pocket: int): bool {
 }
 
 fun plinkoMult(choice: int, bucket: int): int {
-    // tables from play.ts, x100; bucket = number of right steps (0..8)
-    if (choice == 0) {          // low:    5.6 2.1 1.1 1 0.5 1 1.1 2.1 5.6
-        if (bucket == 0 || bucket == 8) { return 560; }
-        if (bucket == 1 || bucket == 7) { return 210; }
-        if (bucket == 2 || bucket == 6) { return 110; }
-        if (bucket == 3 || bucket == 5) { return 100; }
-        return 50;
+    // v5 tables x100 (spec §4.4); bucket = number of right steps (0..8)
+    if (choice == 0) {          // low:    5.37 2.02 1.06 0.96 0.48 0.96 1.06 2.02 5.37
+        if (bucket == 0 || bucket == 8) { return 537; }
+        if (bucket == 1 || bucket == 7) { return 202; }
+        if (bucket == 2 || bucket == 6) { return 106; }
+        if (bucket == 3 || bucket == 5) { return 96; }
+        return 48;
     }
-    if (choice == 1) {          // medium: 13 3 1.3 0.7 0.4 0.7 1.3 3 13
-        if (bucket == 0 || bucket == 8) { return 1300; }
-        if (bucket == 1 || bucket == 7) { return 300; }
-        if (bucket == 2 || bucket == 6) { return 130; }
-        if (bucket == 3 || bucket == 5) { return 70; }
-        return 40;
+    if (choice == 1) {          // medium: 20.17 3.36 1.68 0.34 0.25 0.34 1.68 3.36 20.17
+        if (bucket == 0 || bucket == 8) { return 2017; }
+        if (bucket == 1 || bucket == 7) { return 336; }
+        if (bucket == 2 || bucket == 6) { return 168; }
+        if (bucket == 3 || bucket == 5) { return 34; }
+        return 25;
     }
-    // high: 29 4 1.5 0.3 0.2 0.3 1.5 4 29
-    if (bucket == 0 || bucket == 8) { return 2900; }
-    if (bucket == 1 || bucket == 7) { return 400; }
-    if (bucket == 2 || bucket == 6) { return 150; }
-    if (bucket == 3 || bucket == 5) { return 30; }
-    return 20;
+    // high: 27.81 3.84 1.44 0.29 0.19 0.29 1.44 3.84 27.81
+    if (bucket == 0 || bucket == 8) { return 2781; }
+    if (bucket == 1 || bucket == 7) { return 384; }
+    if (bucket == 2 || bucket == 6) { return 144; }
+    if (bucket == 3 || bucket == 5) { return 29; }
+    return 19;
+}
+
+// Slots v5 (spec §4.3): one 20-stop strip per reel, rand(20) per reel.
+// Symbol indices 0..5 = [STAR, CHY, BELL, GEM, BAR, 7] with strip
+// weights [5,4,4,3,2,2]: stops 0-4 STAR, 5-8 CHY, 9-12 BELL,
+// 13-15 GEM, 16-17 BAR, 18-19 SEVEN. Triples x100 by symbol:
+// [400, 600, 800, 1000, 1500, 6000]; any exact pair 150. RTP 94.93%.
+fun slotSymbol(stop: int): int {
+    if (stop < 5) { return 0; }    // STAR x5
+    if (stop < 9) { return 1; }    // CHY x4
+    if (stop < 13) { return 2; }   // BELL x4
+    if (stop < 16) { return 3; }   // GEM x3
+    if (stop < 18) { return 4; }   // BAR x2
+    return 5;                      // 7 x2
+}
+fun slotTripleX100(symbol: int): int {
+    if (symbol == 0) { return 400; }   // STAR 4x
+    if (symbol == 1) { return 600; }   // CHY 6x
+    if (symbol == 2) { return 800; }   // BELL 8x
+    if (symbol == 3) { return 1000; }  // GEM 10x
+    if (symbol == 4) { return 1500; }  // BAR 15x
+    return 6000;                       // 7 jackpot 60x
 }
 
 // Card index 0..51: rank = card % 13 (0=A .. 12=K), suit = card / 13.
@@ -739,39 +844,39 @@ fun computeMultX100(game: int, choice: int, picks: int, beta: int): int {
         val d1 = rand(beta, counter, 6) + 1; counter += 1;
         val d2 = rand(beta, counter, 6) + 1; counter += 1;
         val sum = d1 + d2;
-        if (choice == 0) { return sum < 7 ? 230 : 0; }
-        if (choice == 1) { return sum > 7 ? 230 : 0; }
-        if (choice == 2) { return sum == 7 ? 576 : 0; }
-        // exact sum = choice - 1 (choice 3..13 -> sum 2..12)
-        if (sum == choice - 1) { return 3456 / diceWays(sum); }
+        if (choice == 0) { return sum < 7 ? 228 : 0; }
+        if (choice == 1) { return sum > 7 ? 228 : 0; }
+        if (choice == 2) { return sum == 7 ? 570 : 0; }
+        // exact sum = choice - 1 (choice 3..13 -> sum 2..12): 34.2/ways
+        if (sum == choice - 1) { return 3420 / diceWays(sum); }
         return 0;
     }
 
     if (game == GAME_ROULETTE) {
         val pocket = rand(beta, counter, 37); counter += 1;
-        if (choice <= 36) { return pocket == choice ? 3600 : 0; }
+        if (choice <= 36) { return pocket == choice ? 3500 : 0; }
         if (pocket == 0) { return 0; }            // zero loses outside bets
-        if (choice == 37) { return isRed(pocket) ? 200 : 0; }
-        if (choice == 38) { return isRed(pocket) ? 0 : 200; }
-        if (choice == 39) { return pocket % 2 == 0 ? 200 : 0; }
-        if (choice == 40) { return pocket % 2 == 1 ? 200 : 0; }
-        if (choice == 41) { return pocket <= 12 ? 300 : 0; }
-        if (choice == 42) { return pocket >= 13 && pocket <= 24 ? 300 : 0; }
-        return pocket >= 25 ? 300 : 0;            // choice 43, third dozen
+        if (choice == 37) { return isRed(pocket) ? 195 : 0; }
+        if (choice == 38) { return isRed(pocket) ? 0 : 195; }
+        if (choice == 39) { return pocket % 2 == 0 ? 195 : 0; }
+        if (choice == 40) { return pocket % 2 == 1 ? 195 : 0; }
+        if (choice == 41) { return pocket <= 12 ? 293 : 0; }
+        if (choice == 42) { return pocket >= 13 && pocket <= 24 ? 293 : 0; }
+        if (choice == 43) { return pocket >= 25 ? 293 : 0; } // third dozen
+        // v5 columns: 44 = 1,4,..,34 (pocket%3==1), 45 = 2,5,..,35 (%3==2),
+        // 46 = 3,6,..,36 (%3==0); same 12 pockets / 2.93x as a dozen
+        if (choice == 44) { return pocket % 3 == 1 ? 293 : 0; }
+        if (choice == 45) { return pocket % 3 == 2 ? 293 : 0; }
+        return pocket % 3 == 0 ? 293 : 0;        // choice 46
     }
 
     if (game == GAME_SLOTS) {
-        // reels 0..5 = [7, BAR, GEM, BELL, CHY, STAR]
-        val a = rand(beta, counter, 6); counter += 1;
-        val b = rand(beta, counter, 6); counter += 1;
-        val c = rand(beta, counter, 6); counter += 1;
-        if (a == b && b == c) {
-            if (a == 0) { return 2500; }          // triple 7
-            if (a == 1) { return 1000; }          // triple BAR
-            if (a == 2 || a == 3) { return 500; } // GEM / BELL
-            return 200;                           // CHY / STAR
-        }
-        if (a == b || b == c || a == c) { return 150; }
+        // v5: rand(20) per reel -> weighted strip symbol (slotSymbol)
+        val a = slotSymbol(rand(beta, counter, 20)); counter += 1;
+        val b = slotSymbol(rand(beta, counter, 20)); counter += 1;
+        val c = slotSymbol(rand(beta, counter, 20)); counter += 1;
+        if (a == b && b == c) { return slotTripleX100(a); }
+        if (a == b || b == c || a == c) { return 150; } // any exact pair 1.5x
         return 0;
     }
 
@@ -798,8 +903,8 @@ fun computeMultX100(game: int, choice: int, picks: int, beta: int): int {
             }
         }
         val hits = popcount(picks & drawMask);
-        // full card only, per-pick multiplier; partial hits pay 0
-        return hits == choice ? kenoMultX100(choice) : 0;
+        // v5 partial-hit tiers (0 below the lowest tier for the pick count)
+        return kenoMultX100(choice, hits);
     }
 
     if (game == GAME_BACCARAT) {
@@ -836,11 +941,10 @@ fun computeMultX100(game: int, choice: int, picks: int, beta: int): int {
         var winner = 2;
         if (pt > bt) { winner = 0; }
         if (bt > pt) { winner = 1; }
-        if (choice == 2) { return winner == 2 ? 900 : 0; }   // tie 9x
+        if (choice == 2) { return winner == 2 ? 1010 : 0; }  // tie 10.10x
         if (winner == 2) { return 100; }          // tie returns the wager
-        // player 2x; banker 1.95x (standard 5% commission — at 2x the
-        // banker bet was ~101.3% RTP, a bank drain)
-        return winner == choice ? (choice == 1 ? 195 : 200) : 0;
+        // v5: player 1.91x, banker 1.86x (94.69% / 94.85% RTP)
+        return winner == choice ? (choice == 1 ? 186 : 191) : 0;
     }
 
     // GAME_HILO: two distinct cards, rank compare, ace low .. king high
@@ -987,11 +1091,16 @@ fun dealerPlayPacked(beta: int, counter: int, dealtMask: int,
     return (hand, c, mask);
 }
 
-// play.ts bjPayout returned amount for one hand. A two-card 21 pays
-// 2.5x (natural), including a split hand that makes 21 in two cards,
+// Returned amount for one blackjack hand. A two-card 21 pays 2.5x
+// (natural), including a split hand that makes 21 in two cards,
 // exactly as the original; dealer natural pushes a player natural
-// and beats every other hand.
-fun bjHandPayout(stake: coins, player: int, dealer: int, doubled: bool): coins {
+// and beats every other hand (player 21 in 3+ cards pushes it).
+// v5 win price is per unit WAGERED: winX100 = 188 solo / 193
+// two-seat, so a doubled win returns 2 * 1.88 = 3.76x the initial
+// stake and a push returns the full wager (2x if doubled). Natural
+// pays 2.5x the per-hand stake (never doubled). Spec §4.9/§4.12.
+fun bjHandPayout(stake: coins, player: int, dealer: int, doubled: bool,
+                 winX100: int): coins {
     var wager: coins = stake;
     if (doubled) { wager = stake * 2; }
     val you = bjTotal(player);
@@ -1000,41 +1109,67 @@ fun bjHandPayout(stake: coins, player: int, dealer: int, doubled: bool): coins {
     val houseNatural = isNatural(dealer);
     if (you > 21) { return 0; }
     if (youNatural && houseNatural) { return wager; }
-    if (youNatural) { return stake * 5 / 2; }
-    if (house > 21 || you > house) { return wager * 2; }
+    if (youNatural) { return stake * 250 / 100; }
+    if (house > 21 || you > house) { return wager * winX100 / 100; }
     if (you == house) { return wager; }
     return 0;
 }
 
-// Mines multiplier x100 after `safe` safe picks: the fair-odds product
-// prod_{i<safe} (25-i)/(22-i) (play.ts mineMult) times a 0.97 house-edge
-// factor — the old fair table was exactly 100% RTP. x100 value is
-// round-half-up(97 * num / den), so cashing out at any safe count
-// returns ~97% RTP (96.80%..97.15% after x100 rounding). At 22 safe
-// (auto-cashout) it is exactly 223100 = 2231x.
-fun minesMultX100(safe: int): int {
-    var num = 1;
-    var den = 1;
+// Mines v5 (spec §4.8): mine count m in {3,5,10,15,20,24} chosen at
+// StartSession. Cash-out after `safe` safe picks pays the exact
+// rational floor(stake * 95 * C(25,safe) / (100 * C(25-m,safe))) in
+// raw units (no x100 rounding), i.e. 0.95 edge at every cash-out
+// point / count (95.00% RTP), capped at 1,000x stake: a pick that
+// reaches/crosses the cap (or opens the last safe tile) auto-cashes
+// at min(formula, 1000x). Reserve is that capped max — except
+// 24 mines, whose only step pays 23.75x, so it reserves 23.75x.
+fun validMineCount(m: int): bool {
+    return m == 3 || m == 5 || m == 10 || m == 15 || m == 20 || m == 24;
+}
+fun minesCashout(stake: coins, safe: int, mineCount: int): coins {
+    if (safe == 0) { return 0; }
+    var num = 1;   // C(25,safe) * safe!  (product form, exact)
+    var den = 1;   // C(25-m,safe) * safe!
     var i = 0;
     while (i < safe) {
         num *= 25 - i;
-        den *= 22 - i;
+        den *= 25 - mineCount - i;
         i += 1;
     }
-    return (num * 194 + den) / (2 * den);
-}
-fun minesCashout(stake: coins, safe: int): coins {
-    if (safe == 0) { return 0; }
-    return stake * minesMultX100(safe) / 100;
+    var payout = stake * 95 * num / (100 * den);
+    if (payout > stake * 1000) { payout = stake * 1000; } // 1,000x cap
+    return payout;
 }
 
-// Session reserve (max payout) and upfront escrow per game.
-fun sessionReserve(game: int, stake: coins): coins {
-    if (game == GAME_MINES) { return stake * 2231; }        // 22 safe, 0.97 edge
+// Hi-lo streak v5 (spec §4.7): M0 = 0.95 (edge taken once); each hit
+// multiplies M by (remaining - matchCards) / winningCards counted
+// from the depleting deck and current rank; a match consumes the
+// card and leaves M unchanged (push-continue); a miss loses the
+// stake; cash out after >= 1 hit; reaching/crossing 20x auto-cashes
+// at exactly 20x. RTP 95.00% at every cash-out point at/below cap.
+// M is kept at 1e18 fixed point (not x100): per-step floor error is
+// <1e-18 relative, so the payout is within 1 raw unit of the exact
+// rational floor at any stake — no x100 drift.
+const HILO_MULT_SCALE: int = 1000000000000000000; // 1e18
+const HILO_MULT_START: int = 950000000000000000;  // M0 = 0.95
+const HILO_MULT_CAP:   int = 20000000000000000000; // 20x
+fun hiloCashout(stake: coins, multScaled: int): coins {
+    var payout = stake * multScaled / HILO_MULT_SCALE;
+    if (payout > stake * 20) { payout = stake * 20; }
+    return payout;
+}
+
+// Session reserve (max payout = keeper-timeout liability) per game.
+fun sessionReserve(game: int, stake: coins, mineCount: int): coins {
+    if (game == GAME_HILO) { return stake * 20; }           // streak cap 20x
+    if (game == GAME_MINES) {
+        if (mineCount == 24) { return stake * 2375 / 100; } // only step 23.75x
+        return stake * 1000;                                // 1,000x cap
+    }
     if (game == GAME_BLACKJACK) { return stake * 5; }       // split naturals
-    if (game == GAME_HOLDEM) { return stake * 105; }        // royal + call
-    if (game == GAME_HEADSUP) { return stake * 196 / 100; } // 2x less 2% rake
-    return stake * 5;                                       // two-seat naturals
+    if (game == GAME_HOLDEM) { return stake * 105; }        // royal (per ante)
+    if (game == GAME_HEADSUP) { return stake * 190 / 100; } // win 1.90x
+    return stake * 5;                                       // two-seat naturals (per seat-stake)
 }
 fun sessionEscrow(game: int, stake: coins): coins {
     if (game == GAME_TWOSEAT) { return stake * 2; } // both seats post stake
@@ -1683,6 +1818,7 @@ fun onInternalMessage(in: InMessage) {
         var sess = sessFound.loadValue();
         assert (sess.id == extra.sessionId) throw E_NO_SESSION;
         var ex = sess.extra.load();
+        var ex2 = sess.extra2.load();
         var proof = sess.proof.load();
         val beta = sessionBetaFor(reveal, extra.playerSeed, p.player,
             sess.id, sess.step, sess.game, extra.action, extra.arg);
@@ -1693,19 +1829,75 @@ fun onInternalMessage(in: InMessage) {
         var settled = false;
         var payout: coins = 0;
 
-        if (sess.game == GAME_MINES) {
-            // Pick: mine with probability 3 / remaining tiles.
+        if (sess.game == GAME_HILO) {
+            // Streak: deal shows the first card; higher/lower draws one
+            // card without replacement from the depleting deck.
+            if (extra.action == ACT_DEAL) {
+                val (card, k1, m1) = drawRemaining(beta, counter, ex.dealtMask);
+                counter = k1; ex.dealtMask = m1;
+                ex.cardsA = handOf1(card);
+            } else {
+                val curRank = handCard(ex.cardsA, 0) % 13;
+                // Count remaining / match / winning cards BEFORE the draw.
+                var remaining = 0;
+                var matchCards = 0;
+                var winning = 0;
+                var cardIdx = 0;
+                while (cardIdx < 52) {
+                    if ((ex.dealtMask & (1 << cardIdx)) == 0) {
+                        remaining += 1;
+                        val r = cardIdx % 13;
+                        if (r == curRank) { matchCards += 1; }
+                        else if (extra.action == ACT_HIGHER && r > curRank) { winning += 1; }
+                        else if (extra.action == ACT_LOWER && r < curRank) { winning += 1; }
+                    }
+                    cardIdx += 1;
+                }
+                val (card, k1, m1) = drawRemaining(beta, counter, ex.dealtMask);
+                counter = k1; ex.dealtMask = m1;
+                val newRank = card % 13;
+                if (newRank == curRank) {
+                    // match: push-continue, multiplier/hits unchanged
+                    ex.cardsA = handOf1(card);
+                    if (remaining <= 1 && ex2.hiloHits > 0) {
+                        settled = true; // deck exhausted
+                        payout = hiloCashout(sess.stake, ex2.hiloMultScaled);
+                    }
+                } else if ((extra.action == ACT_HIGHER && newRank > curRank)
+                        || (extra.action == ACT_LOWER && newRank < curRank)) {
+                    // hit: M *= (remaining - match) / winning (winning > 0 here)
+                    ex2.hiloMultScaled = ex2.hiloMultScaled
+                        * (remaining - matchCards) / winning;
+                    ex2.hiloHits += 1;
+                    ex.cardsA = handOf1(card);
+                    if (ex2.hiloMultScaled >= HILO_MULT_CAP) {
+                        settled = true; // auto-cash at the 20x cap
+                        payout = sess.stake * 20;
+                    } else if (remaining <= 1) {
+                        settled = true; // deck exhausted
+                        payout = hiloCashout(sess.stake, ex2.hiloMultScaled);
+                    }
+                } else {
+                    settled = true; // miss loses the stake
+                    payout = 0;
+                }
+            }
+        } else if (sess.game == GAME_MINES) {
+            // Pick: mine with probability mineCount / remaining tiles.
             val remaining = 25 - ex.safeCount;
             val draw = rand(beta, 0, remaining);
-            if (draw < 3) {
+            if (draw < ex2.mineCount) {
                 settled = true;
                 payout = 0;
             } else {
                 ex.openedMask |= 1 << extra.arg;
                 ex.safeCount += 1;
-                if (ex.safeCount >= 22) {
+                // auto-cash on the last safe tile or at the 1,000x cap
+                if (ex.safeCount >= 25 - ex2.mineCount
+                        || minesCashout(sess.stake, ex.safeCount, ex2.mineCount)
+                            >= sess.stake * 1000) {
                     settled = true;
-                    payout = minesCashout(sess.stake, ex.safeCount);
+                    payout = minesCashout(sess.stake, ex.safeCount, ex2.mineCount);
                 }
             }
         } else if (sess.game == GAME_BLACKJACK) {
@@ -1721,7 +1913,7 @@ fun onInternalMessage(in: InMessage) {
                         ex.dealtMask, ex.dealer);
                     counter = k4; ex.dealtMask = m4; ex.dealer = dealerHand;
                     settled = true;
-                    payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false);
+                    payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false, 188);
                 }
             } else if (extra.action == ACT_HIT) {
                 val activeB = (ex.flags & 4) != 0;
@@ -1744,10 +1936,10 @@ fun onInternalMessage(in: InMessage) {
                     counter = k2; ex.dealtMask = m2; ex.dealer = dealerHand;
                     settled = true;
                     if (isSplit) {
-                        payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false)
-                            + bjHandPayout(sess.stake, ex.cardsB, ex.dealer, false);
+                        payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false, 188)
+                            + bjHandPayout(sess.stake, ex.cardsB, ex.dealer, false, 188);
                     } else {
-                        payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false);
+                        payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false, 188);
                     }
                 }
             } else if (extra.action == ACT_STAND) {
@@ -1756,10 +1948,10 @@ fun onInternalMessage(in: InMessage) {
                 counter = k1; ex.dealtMask = m1; ex.dealer = dealerHand;
                 settled = true;
                 if ((ex.flags & 2) != 0) {
-                    payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false)
-                        + bjHandPayout(sess.stake, ex.cardsB, ex.dealer, false);
+                    payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false, 188)
+                        + bjHandPayout(sess.stake, ex.cardsB, ex.dealer, false, 188);
                 } else {
-                    payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false);
+                    payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false, 188);
                 }
             } else if (extra.action == ACT_DOUBLE) {
                 val (card, k1, m1) = drawRemaining(beta, counter, ex.dealtMask);
@@ -1772,7 +1964,7 @@ fun onInternalMessage(in: InMessage) {
                     val (dealerHand, k2, m2) = dealerPlayPacked(beta, counter,
                         ex.dealtMask, ex.dealer);
                     counter = k2; ex.dealtMask = m2; ex.dealer = dealerHand;
-                    payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, true);
+                    payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, true, 188);
                 }
             } else if (extra.action == ACT_SPLIT) {
                 val first = handCard(ex.cardsA, 0);
@@ -1788,8 +1980,8 @@ fun onInternalMessage(in: InMessage) {
                         ex.dealtMask, ex.dealer);
                     counter = k3; ex.dealtMask = m3; ex.dealer = dealerHand;
                     settled = true;
-                    payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false)
-                        + bjHandPayout(sess.stake, ex.cardsB, ex.dealer, false);
+                    payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false, 188)
+                        + bjHandPayout(sess.stake, ex.cardsB, ex.dealer, false, 188);
                 }
             }
         } else if (sess.game == GAME_TWOSEAT) {
@@ -1808,8 +2000,8 @@ fun onInternalMessage(in: InMessage) {
                         ex.dealtMask, ex.dealer);
                     counter = k6; ex.dealtMask = m6; ex.dealer = dealerHand;
                     settled = true;
-                    payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false)
-                        + bjHandPayout(sess.stake, ex.cardsB, ex.dealer, false);
+                    payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false, 193)
+                        + bjHandPayout(sess.stake, ex.cardsB, ex.dealer, false, 193);
                 } else if (isNatural(ex.cardsA)) {
                     ex.flags |= 4; // seat A done, play seat B
                 }
@@ -1828,8 +2020,8 @@ fun onInternalMessage(in: InMessage) {
                             ex.dealtMask, ex.dealer);
                         counter = k2; ex.dealtMask = m2; ex.dealer = dealerHand;
                         settled = true;
-                        payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false)
-                            + bjHandPayout(sess.stake, ex.cardsB, ex.dealer, false);
+                        payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false, 193)
+                            + bjHandPayout(sess.stake, ex.cardsB, ex.dealer, false, 193);
                     }
                 }
             } else if (extra.action == ACT_STAND) {
@@ -1837,8 +2029,8 @@ fun onInternalMessage(in: InMessage) {
                     ex.dealtMask, ex.dealer);
                 counter = k1; ex.dealtMask = m1; ex.dealer = dealerHand;
                 settled = true;
-                payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false)
-                    + bjHandPayout(sess.stake, ex.cardsB, ex.dealer, false);
+                payout = bjHandPayout(sess.stake, ex.cardsA, ex.dealer, false, 193)
+                    + bjHandPayout(sess.stake, ex.cardsB, ex.dealer, false, 193);
             }
         } else if (sess.game == GAME_HOLDEM) {
             if (extra.action == ACT_DEAL) {
@@ -1886,11 +2078,11 @@ fun onInternalMessage(in: InMessage) {
                 val you = bestHandPacked(playerSeven);
                 val house = bestHandPacked(dealerSeven);
                 if (!dealerQualifies(dealerSeven, house)) {
-                    payout = sess.stake * 4; // ante pays, call returns
+                    payout = sess.stake * 396 / 100; // ante win 1.96x + call back
                 } else {
                     if (you > house) {
                         val royal = you >= 80000000000 + 1400000000;
-                        payout = royal ? sess.stake * 105 : sess.stake * 6;
+                        payout = royal ? sess.stake * 105 : sess.stake * 596 / 100; // ante 1.96x + call win 4x
                     } else if (you == house) {
                         payout = sess.stake * 3;
                     } else {
@@ -1932,7 +2124,7 @@ fun onInternalMessage(in: InMessage) {
                     settled = true;
                     val you = bestHandPacked(combineHands(ex.cardsA, ex.board));
                     val seat = bestHandPacked(combineHands(ex.dealer, ex.board));
-                    if (you > seat) { payout = sess.stake * 196 / 100; }
+                    if (you > seat) { payout = sess.stake * 190 / 100; } // 1.90x, 5% rake
                     else if (you == seat) { payout = sess.stake; }
                     else { payout = 0; }
                 }
@@ -1940,6 +2132,7 @@ fun onInternalMessage(in: InMessage) {
         }
 
         sess.extra = ex.toCell();
+        sess.extra2 = ex2.toCell();
         sess.proof = proof.toCell();
         if (settled) {
             cnt.reserved -= sess.reservedAmt;
@@ -2071,12 +2264,13 @@ fun onInternalMessage(in: InMessage) {
         return;
     }
 
-    // ===== v4: interactive sessions =====
+    // ===== interactive sessions (v4 games 7-11 + v5 hi-lo streak 6) =====
     // One active session per player (global). Start escrows the stake
     // (two-seat: both seats) vault -> bank and reserves the session's
     // max payout; bank must cover reserved across single rounds and
     // sessions combined. Mines needs no deal reveal (tiles are decided
-    // per pick), other games queue a deal step.
+    // per pick), other games queue a deal step (hi-lo deal shows the
+    // first card). Optional trailing arg:uint16 = mines mine count.
     if (op == 0x5249530E) {                           // StartSession
         assert (cfg.tokenSet) throw E_TOKEN_NOT_SET;
         assert (cfg.walletSet) throw E_WALLET_NOT_SET;
@@ -2084,11 +2278,23 @@ fun onInternalMessage(in: InMessage) {
         val game = body.loadUint(8);
         val stake = body.loadCoins();
         val playerSeed = body.loadUint(256);
-        assert (game >= GAME_MINES && game <= GAME_TWOSEAT) throw E_BAD_GAME;
+        var startArg = 0;
+        if (body.remainingBitsCount() >= 16) { startArg = body.loadUint(16); }
+        assert (game == GAME_HILO
+            || (game >= GAME_MINES && game <= GAME_TWOSEAT)) throw E_BAD_GAME;
         assert (validSessionStake(game, stake)) throw E_BAD_STAKE;
+        // mines arg = mine count (absent/0 = 3, the v4 default);
+        // every other game must send arg 0/absent
+        var mineCount = 0;
+        if (game == GAME_MINES) {
+            mineCount = startArg == 0 ? 3 : startArg;
+            assert (validMineCount(mineCount)) throw E_BAD_CHOICE;
+        } else {
+            assert (startArg == 0) throw E_BAD_CHOICE;
+        }
         assert (!maps2.sessions.get(sender).isFound) throw E_SESSION_ACTIVE;
         val escrow = sessionEscrow(game, stake);
-        val reserve = sessionReserve(game, stake);
+        val reserve = sessionReserve(game, stake, mineCount);
         val bal = vaultOfStorage(maps, sender);
         assert (bal >= escrow) throw E_INSUFFICIENT_VAULT;
         assert (cnt.bank + escrow >= cnt.reserved + reserve) throw E_BANK_TOO_LOW;
@@ -2117,6 +2323,11 @@ fun onInternalMessage(in: InMessage) {
             }.toCell(),
             proof: SessionProof {
                 playerSeed: playerSeed, lastBeta: 0, lastReveal: 0,
+            }.toCell(),
+            extra2: SessionExtra2 {
+                mineCount: mineCount,
+                hiloMultScaled: game == GAME_HILO ? HILO_MULT_START : 0,
+                hiloHits: 0,
             }.toCell(),
         };
         if (game == GAME_MINES) {
@@ -2151,13 +2362,21 @@ fun onInternalMessage(in: InMessage) {
         var sess = sessFound.loadValue();
         assert (sess.phase == PHASE_PLAYER) throw E_SESSION_WAITING;
         var ex = sess.extra.load();
+        val ex2 = sess.extra2.load();
         val activeB = (ex.flags & 4) != 0;
         val isSplit = (ex.flags & 2) != 0;
 
         // --- immediate settlements / advances (no reveal) ---
-        if (sess.game == GAME_MINES && action == ACT_CASHOUT) {
-            assert (ex.safeCount > 0) throw E_BAD_ACTION;
-            val payout = minesCashout(sess.stake, ex.safeCount);
+        if ((sess.game == GAME_MINES || sess.game == GAME_HILO)
+                && action == ACT_CASHOUT) {
+            var payout: coins = 0;
+            if (sess.game == GAME_MINES) {
+                assert (ex.safeCount > 0) throw E_BAD_ACTION;
+                payout = minesCashout(sess.stake, ex.safeCount, ex2.mineCount);
+            } else {
+                assert (ex2.hiloHits > 0) throw E_BAD_ACTION;
+                payout = hiloCashout(sess.stake, ex2.hiloMultScaled);
+            }
             cnt.reserved -= sess.reservedAmt;
             maps2.sessions.delete(sender);
             v4c.sessionCount -= 1;
@@ -2211,7 +2430,10 @@ fun onInternalMessage(in: InMessage) {
 
         // --- validate reveal-needing actions + extra escrows ---
         var extraEscrow: coins = 0;
-        if (sess.game == GAME_MINES) {
+        if (sess.game == GAME_HILO) {
+            assert (action == ACT_HIGHER || action == ACT_LOWER)
+                throw E_BAD_ACTION;
+        } else if (sess.game == GAME_MINES) {
             assert (action == ACT_PICK) throw E_BAD_ACTION;
             assert (arg < 25) throw E_BAD_ACTION;
             assert ((ex.openedMask & (1 << arg)) == 0) throw E_BAD_ACTION;
@@ -2265,8 +2487,9 @@ fun onInternalMessage(in: InMessage) {
     }
 
     // Anyone closes an abandoned session after the player deadline:
-    // mines pays its accrued cash-out, other games forfeit the wager
-    // (loss split applies). Awaiting-reveal sessions use TimeoutSettle.
+    // mines / hi-lo streak pay their accrued cash-out (hi-lo needs
+    // >=1 hit, else 0), other games forfeit the wager (loss split
+    // applies). Awaiting-reveal sessions use TimeoutSettle.
     if (op == 0x52495310) {                           // CloseAbandoned
         val player = body.loadAddress();
         val sessFound = maps2.sessions.get(player);
@@ -2275,9 +2498,12 @@ fun onInternalMessage(in: InMessage) {
         assert (sess.phase == PHASE_PLAYER) throw E_SESSION_WAITING;
         assert (blockchain.now() > sess.deadline) throw E_NOT_ABANDONED;
         val ex = sess.extra.load();
+        val ex2 = sess.extra2.load();
         var payout: coins = 0;
         if (sess.game == GAME_MINES) {
-            payout = minesCashout(sess.stake, ex.safeCount);
+            payout = minesCashout(sess.stake, ex.safeCount, ex2.mineCount);
+        } else if (sess.game == GAME_HILO && ex2.hiloHits > 0) {
+            payout = hiloCashout(sess.stake, ex2.hiloMultScaled);
         }
         cnt.reserved -= sess.reservedAmt;
         maps2.sessions.delete(player);
@@ -2691,23 +2917,28 @@ get fun stakerUndistributed(): coins {
 // sessionOf(player) -> (found, sessionId, game, phase, stake, wagered,
 //  reservedAmt, step, deadline, pendingQueryId, dealtMask, cardsA,
 //  cardsB, dealer, board, flags, openedMask, safeCount, playerSeed,
-//  lastBeta, lastReveal). Packed hands: count bits 0..3, card i in
-//  6 bits at 4+6*i; card rank = card % 13 (0=A..12=K), suit = card/13.
-//  flags: bit0 doubled, bit1 split, bit2 active hand B, bit3 called.
-get fun sessionOf(who: address): (bool, uint64, uint8, uint8, coins, coins, coins, uint32, uint64, uint64, uint64, uint128, uint128, uint128, uint128, uint32, uint32, uint8, uint256, uint256, uint256) {
+//  lastBeta, lastReveal, mineCount, hiloMultScaled, hiloHits).
+//  v5 appends mineCount (mines, else 0), hiloMultScaled (hi-lo streak
+//  cumulative multiplier x1e18 as uint128, starts 0.95e18, else 0) and hiloHits.
+//  Packed hands: count bits 0..3, card i in 6 bits at 4+6*i; card
+//  rank = card % 13 (0=A..12=K), suit = card/13. Hi-lo current card is
+//  cardsA (one card). flags: bit0 doubled, bit1 split, bit2 active
+//  hand B, bit3 called.
+get fun sessionOf(who: address): (bool, uint64, uint8, uint8, coins, coins, coins, uint32, uint64, uint64, uint64, uint128, uint128, uint128, uint128, uint32, uint32, uint8, uint256, uint256, uint256, uint8, uint128, uint8) {
     val (v4c, chapel, maps2, maps3) = loadV4Parts();
     val r = maps2.sessions.get(who);
     if (!r.isFound) {
-        return (false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        return (false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     }
     val sess = r.loadValue();
     val ex = sess.extra.load();
+    val ex2 = sess.extra2.load();
     val proof = sess.proof.load();
     return (true, sess.id, sess.game, sess.phase, sess.stake, sess.wagered,
         sess.reservedAmt, sess.step, sess.deadline, sess.pendingQueryId,
         ex.dealtMask, ex.cardsA, ex.cardsB, ex.dealer, ex.board, ex.flags,
         ex.openedMask, ex.safeCount, proof.playerSeed, proof.lastBeta,
-        proof.lastReveal);
+        proof.lastReveal, ex2.mineCount, ex2.hiloMultScaled, ex2.hiloHits);
 }
 // locksOf(player) -> (count, headLockId, tailLockId, totalLocked);
 // walk lockOf(id).next from head to enumerate (0 = end).
