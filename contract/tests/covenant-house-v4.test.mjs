@@ -313,7 +313,7 @@ async function setup({ fundBank = 100_000_000n * TOK, deposit = 10_000_000n * TO
     beginCell().storeUint(OP.SetKeeper, 32).storeAddress(keeper.address).endCell()));
   const chainObj = buildChain(500, 123456789n); // fixed tail: deterministic seed searches
   ctx.chain = { ...chainObj, idx: 0 };
-  ctx.ok(await ctx.send(keeper, toNano('0.05'), beginCell().storeUint(OP.CommitChain, 32)
+  ctx.ok(await ctx.send(owner, toNano('0.05'), beginCell().storeUint(OP.CommitChain, 32)
     .storeUint(chainObj.commitment, 256).storeUint(chainObj.reveals.length, 32).endCell()));
   return ctx;
 }
@@ -1116,7 +1116,7 @@ test('holy lottery: all entry modes, close, draw pays 90% and carries 10%', asyn
   assert.equal(await c.numOf('scrollsOf', c.player2.address), 0n);
   let lot = await c.lotteryData();
   assert.equal(lot.totalScrolls, 26n);
-  assert.equal(lot.entryCount, 2);
+  assert.equal(lot.entryCount, 4); // entries no longer merge (binary-search draw)
   assert.equal(lot.pot, 5n * 10_000_000n + 10n * 10_000_000n); // tithe + pay only
   assert.equal(await c.num('deadPending'), 5n * 10_000_000n);
   c.fails(await c.closeLottery(c.player), 100); // owner only
@@ -1228,8 +1228,12 @@ test('security: queue-grace deadline, keeper cannot play/enter, chain length cap
     beginCell().storeUint(OP.TimeoutSettle, 32).storeUint(q, 64).endCell());
   c.fails(await timeout(3), 113); // too early: queue grace applies
   c.ok(await timeout(1)); // head past its own deadline: max payout
-  // CommitChain length cap: rotation cannot be parked with a huge chain.
+  // Keeper key cannot commit (author) a chain at all.
   c.fails(await c.send(c.keeper, toNano('0.05'),
+    beginCell().storeUint(OP.CommitChain, 32).storeUint(12345n, 256)
+      .storeUint(10, 32).endCell()), 100);
+  // CommitChain length cap: rotation cannot be parked with a huge chain.
+  c.fails(await c.send(c.owner, toNano('0.05'),
     beginCell().storeUint(OP.CommitChain, 32).storeUint(12345n, 256)
       .storeUint(100001, 32).endCell()), 122);
 });

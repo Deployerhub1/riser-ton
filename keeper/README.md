@@ -1,8 +1,10 @@
 # Riser TON Keeper — hash-chain randomness
 
 Settles pending Covenant Floor entries by revealing links from a
-pre-committed hash chain. **No Fortuna, no VRF oracle.** The keeper commits
-a chain commitment to the house contract up front; every entry is then
+pre-committed hash chain. **No Fortuna, no VRF oracle.** The keeper prepares
+a chain and the OWNER commits its commitment to the house contract up front
+(CommitChain is owner-only, so a stolen keeper key cannot author a known
+chain); every entry is then
 settled by the next link, which was fixed before the entry was created.
 The keeper cannot change an outcome after seeing a bet, and withholding a
 reveal is expensive for the house: after an entry's deadline (600s plus
@@ -48,18 +50,25 @@ The loop (poll period `KEEPER_POLL_MS`, default 3s idle; `KEEPER_FAST_POLL_MS`, 
    never trusts local counters.
 2. **Scan** pending entries via `chainData()` (`pendingCount` + `headNonce`).
    Kind enumeration with `pendingOf(q)` (full v4 tuple: kind, sessionId,
-   action, arg, deadline, …) is **deferred until after the reveal loop** —
-   Reveal only needs the head nonce, and enumeration in front of it cost
-   one extra gated RPC per reveal purely for logs/health. Enumeration is
+   action, arg, deadline, …) is **deferred until after the reveal loop**
+   (the head entry itself is re-read pre-reveal as the anti-leak gate). Enumeration is
    cached (entry fields are immutable; overdue entries are re-verified)
    and RPC-budgeted, and partial kind data never blocks revealing. Falls
    back to `nonce()` + `pendingOf(q)` scanning without `chainData()`.
-3. **Chain supply**: when `revealsLeft < KEEPER_ROTATE_BELOW` (default 500),
-   generate + persist (encrypted) the next chain and commit it — the contract
-   queues it as the next chain and activates it automatically at exhaustion,
-   so early commit is always safe. A chain is always persisted **before** its
-   `CommitChain` is sent.
-4. **Reveal** for the oldest pending entry, attaching **≥ 0.02 TON** (v4
+3. **Chain supply** (after reveals, never delaying them): when
+   `revealsLeft < KEEPER_ROTATE_BELOW` (default 500), generate + persist
+   (encrypted) the next chain and flag `needsOwnerCommit` on `/health`
+   with `preparedCommitment`/`preparedReveals` for the owner to commit
+   from their wallet (House desk form). The contract queues it as the next
+   chain and activates it automatically at exhaustion. A chain is always
+   persisted **before** its commitment is exposed for committing.
+4. **Reveal** for the oldest pending entry — only after a pre-reveal
+   verification (fresh `chainData` + `pendingOf(head)`: head still this
+   entry, deadline outside the 15s safety margin, optional verify-RPC
+   agreement), because a bounced reveal publishes the next link while it
+   is still assigned to a later entry. Past the deadline the keeper
+   timeout-settles the head itself instead of racing a reveal. Attaching
+   **≥ 0.02 TON** (v4
    poker showdowns need ~0.013 TON of gas; default attach 0.05, floor
    enforced in config and again at send time). The local index advances
    **only** after the on-chain commitment becomes the reveal that was sent
@@ -105,8 +114,10 @@ down offline, fund ~1 TON, and put the words only in the Railway env var.
 | `KEEPER_CHAIN_FILE` | | `./data/keeper-chain.enc.json` | encrypted chain state path (Railway: point at a volume, e.g. `/data/keeper-chain.enc.json`) |
 | `NETWORK` | | `testnet` | `testnet` \| `mainnet` (also selects W5 wallet id) |
 | `TON_RPC_ENDPOINT` | | toncenter for network | JSON-RPC endpoint override |
+| `KEEPER_VERIFY_RPC_ENDPOINT` | strongly recommended (mainnet) | — | independent second RPC (different provider, https); its chainData must agree before any reveal is sent |
+| `KEEPER_REVEAL_DEADLINE_MARGIN_SEC` | | `15` | never send a reveal this close to the head deadline (bounce-leak race) |
 | `TONCENTER_API_KEY` | strongly recommended | — | raises the toncenter rate ceiling; with a key + toncenter endpoint the RPC gate auto-shrinks 1200ms → 250ms (see Reveal latency). Get a free key at toncenter.com |
-| `KEEPER_DRY_RUN` | | — | `1` = print actions, send nothing (chain still generated + persisted encrypted, so a later real run commits the same chain) |
+| `KEEPER_DRY_RUN` | | — | `1` = print actions, send nothing (chain still generated + persisted encrypted, so the owner can commit that same chain) |
 | `KEEPER_CHAIN_LENGTH` | | `10000` | reveals per chain (single rounds + session steps + lottery draws); shorter = smaller leak window, max 100000 |
 | `KEEPER_ROTATE_BELOW` | | `500` | prepare/commit next chain below this many reveals |
 | `KEEPER_POLL_MS` | | `3000` | idle poll period (one `chainData` read per cycle ≈ 20 req/min) |
@@ -214,8 +225,9 @@ chain is queued on-chain awaiting activation.
    reopens) and the owner must force-rotate the chain.
 3. Set env vars: `HOUSE_ADDRESS`, `NETWORK`, `KEEPER_MNEMONIC`,
    `KEEPER_CHAIN_KEY`, `TONCENTER_API_KEY` (or `TON_RPC_ENDPOINT`).
-4. Deploy, then check logs: startup line shows the keeper wallet address and
-   hash definition; `CommitChain sent/confirmed` means the first chain is live.
+4. Deploy, then check logs/health: startup line shows the keeper wallet
+   address; `needsOwnerCommit: true` with `preparedCommitment` means the
+   owner must commit that chain on the House desk before play opens.
 5. Point Railway health checks at `/health`.
 6. Keep **one replica only** — two keepers racing reveals waste gas and can
    double-send (harmless to outcomes, links are only consumed on-chain once,
@@ -224,8 +236,9 @@ chain is queued on-chain awaiting activation.
 ## SetKeeper (one-time, owner)
 
 The house only accepts `Reveal` from its configured keeper (`CommitChain`:
-owner-or-keeper). At deploy, keeper = owner, so this step is required before
-the bot can settle anything. From the **owner wallet** on the house desk, run
+owner-only). At deploy, keeper = owner, so this step is required before
+the bot can settle anything; the owner then commits the keeper-prepared
+chain (see Rotation). From the **owner wallet** on the house desk, run
 **SetKeeper** (op `0x5249530C`, body `{keeper:address}`) with the keeper
 wallet address printed in the keeper's startup log (`keeperWallet`). The
 keeper address cannot be the house, token, or house jetton wallet
@@ -238,11 +251,12 @@ before opening play.
 
 ## Rotation (normal operation)
 
-Automatic: below 500 reveals the next chain is generated, persisted, and
-committed; the contract queues it (`nextChainQueued: true` in `/health`)
-and activates it at exhaustion. Nothing to do. A 10,000-link chain covers
-10,000 settled entries across single rounds, session steps and lottery
-draws.
+Below 500 reveals the next chain is generated + persisted and `/health`
+flags `needsOwnerCommit` (`ok:false`) with the prepared commitment. The
+owner commits it on the House desk; the contract queues it
+(`nextChainQueued: true`) and activates it at exhaustion. If the owner
+does not commit in time, play stops at exhaustion — it does not drain.
+A 10,000-link chain covers 10,000 settled entries.
 
 ## Incident playbook
 
@@ -267,15 +281,16 @@ state and hope — the keeper will not silently start over.
 
 **Suspected leak (mnemonic, chain key, or chain file)** — assume future
 settlements are predictable and the float is gone:
-1. Stop the keeper service.
-2. Create a **new** keeper wallet, fund ~1 TON.
+1. **Owner pauses the house first** (House desk → Pause house, or
+   `SetPaused` 0x52495319): no new entries can bet against the leaked
+   chain; pending entries still drain.
+2. Stop the keeper service. Create a **new** keeper wallet, fund ~1 TON.
 3. Owner runs **SetKeeper** to the new wallet (old key can no longer reveal).
 4. Generate a **new** `KEEPER_CHAIN_KEY`, delete/retire the old chain file
    (fresh volume path), update env (`KEEPER_MNEMONIC`, `KEEPER_CHAIN_KEY`).
-5. Restart: keeper generates + commits a fresh chain. Pending rounds under
-   the leaked chain cannot be force-rotated until they settle/timeout
-   (deadline; max payout / lottery reopen) — announce the pause and do not let
-   new entries be created against a leaked chain.
+5. Restart: keeper prepares a fresh chain. Once pending has drained,
+   owner **force-commits** the prepared commitment (drops any queued next
+   chain), then unpauses. Never unpause against a leaked chain.
 
 **Wrong house/network env** — keeper logs house + network + wallet at startup;
 `keeper()` mismatch warning means SetKeeper points elsewhere. Fix env, restart.
@@ -283,10 +298,10 @@ settlements are predictable and the float is gone:
 ## Contract interface (verified against CovenantHouse.tolk v4, 2026-12-18)
 
 - `CommitChain` op `0x52495309` `{commitment:uint256, reveals:uint32}`,
-  owner-or-keeper. Active immediately if no live chain and nothing pending;
+  **owner-only** (keeper prepares + exposes the commitment on `/health`). Active immediately if no live chain and nothing pending;
   otherwise queued as next chain (`E_NEXT_CHAIN_SET` if one is already
   queued), auto-activating at exhaustion. Optional trailing owner-only
-  `force` bit replaces the active chain when nothing is pending (recovery);
+  `force` bit replaces the active chain and drops any queued next chain when nothing is pending (leak recovery);
   this keeper never sends it.
 - `Reveal` op `0x5249530A` `{nonce:uint64, reveal:uint256}`, keeper-only;
   nonce must be the head (oldest) pending entry — single round, session

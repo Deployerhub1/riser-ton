@@ -112,7 +112,7 @@ function DeployPanel() {
   }
 
   async function deployHouse() {
-    if (!deploy || busy) return;
+    if (!deploy || busy || wrongNetwork || houseState === "live") return;
     setBusy(true);
     setNote("Asking your wallet to sign the deploy. Check the amount and address there, then approve.");
     try {
@@ -156,7 +156,7 @@ function DeployPanel() {
         </li>
       </ol>
       <p className="mt-2 text-xs text-muted">
-        Connect the wallet that will own the house, on {NETWORK}, with at least 0.6 testnet TON.
+        Connect the wallet that will own the house, on {NETWORK}, with at least 0.6 {NETWORK} TON.
         The deploy itself carries 0.5 TON into the house. Your wallet signs it here; no keys are
         shared with this site.
       </p>
@@ -388,6 +388,67 @@ function TestJettonPanel() {
 }
 
 /**
+ * Migration / first-setup checklist. Each line ticks itself from live
+ * house reads, in the exact order the owner signs them. Shown until
+ * every step is done; then it disappears and the desk is just the desk.
+ * Full runbook: MIGRATION-v6.md in the repo.
+ */
+function SetupChecklist({ deployed }: { deployed: boolean }) {
+  const token = useFloor((s) => s.token);
+  const houseJettonWallet = useFloor((s) => s.houseJettonWallet);
+  const dead = useFloor((s) => s.dead);
+  const keeper = useFloor((s) => s.keeper);
+  const account = useFloor((s) => s.account);
+  const chainCommitment = useFloor((s) => s.chainCommitment);
+  const revealsLeft = useFloor((s) => s.revealsLeft);
+  const bank = useFloor((s) => s.bank);
+  const keeperIsBot = Boolean(keeper && KEEPER_BOT_ADDRESS && sameAddress(keeper, KEEPER_BOT_ADDRESS));
+  const chainLive = Boolean(chainCommitment && revealsLeft != null && revealsLeft > 0);
+  const bankFunded = bank != null && bank !== "0";
+  const steps: Array<{ done: boolean; label: string }> = [
+    { done: deployed, label: "Deploy the house below (0.5 GRAM, owner wallet signs)" },
+    { done: Boolean(token), label: "Set the RISER token (prefilled on testnet — Check, then Confirm)" },
+    { done: Boolean(houseJettonWallet), label: "Set the house jetton wallet (“Read it from the token”, then set once — this locks the token forever)" },
+    { done: Boolean(dead), label: "Set the dead wallet to a burn address nobody controls (never your own wallet)" },
+    {
+      done: keeperIsBot,
+      label: KEEPER_BOT_ADDRESS
+        ? `Set keeper to the bot wallet ${shortAddr(KEEPER_BOT_ADDRESS)} (already funded; prefilled below)`
+        : "Set the keeper bot wallet",
+    },
+    {
+      done: chainLive,
+      label: "Commit the prepared fairness chain (copy preparedCommitment + preparedReveals from the keeper health page into the form below — only you can commit)",
+    },
+    { done: bankFunded, label: "Fund the bank (wins are paid from it)" },
+    { done: chainLive && bankFunded, label: "Deposit to your vault on the Wallet page and play one small round" },
+  ];
+  if (deployed && steps.every((s) => s.done)) return null;
+  const next = steps.findIndex((s) => !s.done);
+  return (
+    <Panel>
+      <p className="eyebrow">House setup · sign in this order</p>
+      <h2 className="panel-title">Migration checklist</h2>
+      <ol className="mt-3 grid gap-2 text-xs leading-relaxed">
+        {steps.map((step, i) => (
+          <li key={step.label} className={step.done ? "text-muted" : i === next ? "text-parchment" : "text-muted"}>
+            <b>{step.done ? "✓" : i === next ? "→" : "·"}</b> {i + 1}. {step.label}
+            {i === next && !step.done ? " — this is your next signature." : ""}
+          </li>
+        ))}
+      </ol>
+      <p className="mt-3 text-xs text-muted">
+        Tables stay preview until the chain is committed and the bank is funded. Nothing here
+        moves mainnet funds — this house is on {NETWORK}.
+        {account && keeper && sameAddress(keeper, account) && !keeperIsBot
+          ? " Right now the keeper still points at your owner wallet, so the bot cannot reveal yet."
+          : ""}
+      </p>
+    </Panel>
+  );
+}
+
+/**
  * The House feature is the dev's alone; the rest of the site stays normal
  * for everyone. A non-owner (or disconnected) visit to /house simply lands
  * back on the Floor — no closed-desk page, nothing that reads as locking
@@ -428,6 +489,9 @@ export function HousePage() {
   const closeLottery = useFloor((s) => s.closeLottery);
   const deadPending = useFloor((s) => s.deadPending);
   const setKeeper = useFloor((s) => s.setKeeper);
+  const commitChain = useFloor((s) => s.commitChain);
+  const paused = useFloor((s) => s.paused);
+  const setPaused = useFloor((s) => s.setPaused);
   const houseJettonWallet = useFloor((s) => s.houseJettonWallet);
   const setToken = useFloor((s) => s.setToken);
   const setDead = useFloor((s) => s.setDead);
@@ -441,8 +505,12 @@ export function HousePage() {
   const [tokenNote, setTokenNote] = useState("");
   const [checkingToken, setCheckingToken] = useState(false);
   const [deadInput, setDeadInput] = useState("");
+  const [deadConfirm, setDeadConfirm] = useState<string | null>(null);
   const [keeperInput, setKeeperInput] = useState(KEEPER_BOT_ADDRESS);
   const [keeperCopied, setKeeperCopied] = useState(false);
+  const [commitmentInput, setCommitmentInput] = useState("");
+  const [revealsInput, setRevealsInput] = useState("10000");
+  const [forceCommit, setForceCommit] = useState(false);
   const [walletInput, setWalletInput] = useState("");
   const [walletNote, setWalletNote] = useState("");
   const [fund, setFund] = useState("");
@@ -576,6 +644,7 @@ export function HousePage() {
             this page becomes the house desk.
           </p>
         </section>
+        <SetupChecklist deployed={false} />
         <DeployPanel />
       </div>
     );
@@ -583,7 +652,10 @@ export function HousePage() {
   if (houseRead === "reading") {
     return <p className="text-muted">Reading the owner from the house.</p>;
   }
-  if (!isOwner) return <RedirectToFloor />;
+  // Pinned owner wallet keeps desk access even if a reader misreports
+  // the on-chain owner; every owner send still re-checks ownership
+  // against both readers, and the contract enforces it regardless.
+  if (!isOwner && !sameAddress(account, OWNER_ADDRESS)) return <RedirectToFloor />;
 
   return (
     <div className="grid gap-6">
@@ -594,6 +666,7 @@ export function HousePage() {
         </h1>
         <p className="lede">One owner. That address funds the bank. There is no second signer.</p>
       </div>
+      <SetupChecklist deployed />
       <Panel>
         <div className="grid grid-cols-2 gap-5 sm:grid-cols-3">
           <Figure label="Bank" value={bank ?? "Unread"} hint={bank === "0" ? "Empty" : "RISER"} />
@@ -690,9 +763,12 @@ export function HousePage() {
                   : ""}
             </p>
             <p>
-              <strong className="text-parchment">Then wait ~a minute.</strong> The keeper commits the
-              fairness chain automatically once it is funded and set — reveals appear here and
-              every table goes live. Nothing else to sign.
+              <strong className="text-parchment">Step 3 — commit the prepared chain below.</strong>{" "}
+              The keeper prepares the fairness chain and shows its commitment on its health page
+              (<span className="mono">preparedCommitment</span>). Paste that commitment and its
+              reveal count into the form below and confirm in your owner wallet — only you can
+              commit a chain, so a stolen keeper key can never slip in a chain it knows. Then
+              every table goes live.
             </p>
           </div>
         ) : null}
@@ -709,6 +785,41 @@ export function HousePage() {
           Only set a wallet you control — it holds the chain secrets and reveals one per round.
           The house itself and the RISER token are refused here.
         </p>
+        <div className="mt-5 grid gap-3 border-t border-line pt-4">
+          <p className="text-xs leading-relaxed text-muted">
+            <strong className="text-parchment">Commit the prepared fairness chain.</strong> Copy{" "}
+            <span className="mono">preparedCommitment</span> and{" "}
+            <span className="mono">preparedReveals</span> from the keeper health page. Commit
+            before the current chain empties (the keeper asks when under 500 reveals are left).
+            Force-commit is only for leak recovery with no round pending — it replaces the live
+            chain and drops any queued next chain.
+          </p>
+          <label className="grid gap-1">
+            <span className="label">Prepared commitment (64 hex characters)</span>
+            <Field value={commitmentInput} onChange={(e) => setCommitmentInput(e.target.value)} placeholder="Paste preparedCommitment from keeper health" aria-label="Prepared commitment" />
+          </label>
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+            <label className="grid flex-1 gap-1">
+              <span className="label">Reveals</span>
+              <Field value={revealsInput} onChange={(e) => setRevealsInput(e.target.value)} placeholder="10000" aria-label="Reveals" />
+            </label>
+            <label className="flex items-center gap-2 text-xs text-muted">
+              <input type="checkbox" checked={forceCommit} onChange={(e) => setForceCommit(e.target.checked)} />
+              Force (leak recovery, no round pending)
+            </label>
+            <Pill disabled={!commitmentInput.trim()} onClick={() => void commitChain(commitmentInput, Number(revealsInput), forceCommit)}>
+              Commit chain
+            </Pill>
+          </div>
+          <div className="flex flex-col gap-3 border-t border-line pt-4 sm:flex-row sm:items-center">
+            <p className="flex-1 text-xs leading-relaxed text-muted">
+              {paused
+                ? "The house is PAUSED — no new rounds or entries. Pending rounds still settle."
+                : "Pause stops new rounds and entries at once (pending rounds still settle). Use it first if a chain secret may have leaked."}
+            </p>
+            <Pill onClick={() => void setPaused(!paused)}>{paused ? "Unpause house" : "Pause house"}</Pill>
+          </div>
+        </div>
       </Panel>
 
       {NETWORK === "testnet" && !walletSet ? <TestJettonPanel /> : null}
@@ -795,16 +906,49 @@ export function HousePage() {
 
       <Panel>
         <h2 className="panel-title">Dead wallet</h2>
-        <p className="mt-2 text-xs text-muted">Set once. 15% of a net loss is sent here.</p>
+        <p className="mt-2 text-xs text-muted">
+          15% of a net loss is sent here to burn.{" "}
+          {dead
+            ? `Currently set to ${dead}. Changing it redirects every future burn cut, so only change it if that address is wrong.`
+            : "Not set yet — the burn cut accrues in the house until it is."}{" "}
+          Use a burn address nobody controls — never your owner wallet, the keeper, or any wallet
+          you hold keys to, or the cut is not burned at all. This desk refuses those addresses.
+        </p>
         <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
           <label className="grid flex-1 gap-1">
             <span className="label">Address</span>
-            <Field value={deadInput} onChange={(e) => setDeadInput(e.target.value)} placeholder="Paste the full TON address" aria-label="Dead wallet" />
+            <Field
+              value={deadInput}
+              onChange={(e) => {
+                setDeadInput(e.target.value);
+                setDeadConfirm(null);
+              }}
+              placeholder="Paste the full TON address"
+              aria-label="Dead wallet"
+            />
           </label>
-          <Pill disabled={!deadInput} onClick={() => void setDead(deadInput.trim())}>
-            Set dead wallet
+          <Pill
+            disabled={!deadInput}
+            onClick={() => {
+              const candidate = deadInput.trim();
+              if (deadConfirm !== candidate) {
+                setDeadConfirm(candidate);
+                return;
+              }
+              setDeadConfirm(null);
+              void setDead(candidate);
+            }}
+          >
+            {deadConfirm ? "Confirm — set this dead wallet" : dead ? "Check and change dead wallet" : "Check dead wallet"}
           </Pill>
         </div>
+        {deadConfirm ? (
+          <p className="mt-3 text-xs text-muted">
+            The burn cut will go to <span className="mono break-all">{deadConfirm}</span>. Check it
+            character for character — it must be an address nobody can spend from — then tap
+            Confirm and approve in your wallet.
+          </p>
+        ) : null}
       </Panel>
 
       <Panel>

@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { Address, beginCell, Dictionary, type Cell } from "@ton/core";
-import { readAccount, runGetter, stackAddresses, stackInts, type GetterOptions, type StackValue } from "@/lib/reads";
+import { readAccount, runGetter, runGetterVerified, stackAddresses, stackInts, type GetterOptions, type StackValue } from "@/lib/reads";
 import type { useTonConnectUI } from "@tonconnect/ui-react";
 import {
   ACTION,
@@ -13,6 +13,7 @@ import {
   NETWORK,
   OPCODES,
   OWNER_ADDRESS,
+  RISER_TOKEN_ADDRESS,
   PLAY_ATTACH,
   REVEAL_TIMEOUT_SECONDS,
   SESSION_ATTACH,
@@ -47,6 +48,8 @@ export type LastRound = {
 
 /** A round sent to the house and still waiting for its reveal. */
 export type PendingRound = {
+  /** Wallet that sent the round; the banner/claim only show for it. */
+  account?: string | null;
   queryId: string | null;
   /** Unix seconds after which anyone may claim the maximum payout. */
   deadline: number | null;
@@ -137,6 +140,8 @@ export type LotteryState = {
 
 /** What this browser sent for the latest session step, so its reveal can be checked. */
 export type StepProof = {
+  /** Wallet that sent the step; the check only restates its own steps. */
+  account?: string | null;
   sessionId: string | null;
   step: number;
   action: number;
@@ -172,6 +177,7 @@ type FloorState = {
   chainActive: boolean | null;
   nextChainSet: boolean | null;
   nextReveals: number | null;
+  paused: boolean | null;
   /** Rounds waiting for a reveal; each one reserves a chain link. */
   pendingCount: number | null;
   deadPending: string | null;
@@ -207,6 +213,8 @@ type FloorState = {
   withdrawBank: (amount: string) => Promise<void>;
   withdrawHouseTon: (amount: string) => Promise<void>;
   setKeeper: (keeper: string) => Promise<void>;
+  commitChain: (commitmentHex: string, reveals: number, force: boolean) => Promise<void>;
+  setPaused: (paused: boolean) => Promise<void>;
   timeoutSettle: (queryId: string) => Promise<void>;
   refreshV4: () => Promise<void>;
   startSession: (table: TableId, stake: number, arg?: number) => Promise<boolean>;
@@ -257,11 +265,27 @@ export function parseUnits(amount: string, decimals = RISER_DECIMALS): bigint | 
   return BigInt(whole) * 10n ** BigInt(decimals) + BigInt(fraction.padEnd(decimals, "0") || "0");
 }
 
+/** One tithe: at least 5 paid scrolls, at most 1,000,000 (house limits). */
+export const TITHE_MIN_PAID = 5;
+export const TITHE_MAX_PAID = 1_000_000;
+
+/**
+ * Tithe scrolls received for `paid` paid scrolls — the house formula,
+ * exact: 5 -> 6 rising to 500 -> 1,100, then a flat 2.2x beyond 500.
+ * Returns 0 outside the house's 5..1,000,000 range.
+ */
+export function titheReceived(paid: number): number {
+  if (!Number.isInteger(paid) || paid < TITHE_MIN_PAID || paid > TITHE_MAX_PAID) return 0;
+  const capped = Math.min(paid, 500);
+  return Math.floor((paid * 120) / 100) + Math.floor((paid * (capped - 5)) / 495);
+}
+
 function failText(error: unknown) {
   if (error instanceof Error && error.message) {
     if (/reject|declin|cancel/i.test(error.message)) {
       return "The wallet did not approve it, so nothing was sent.";
     }
+    if (/https?:\/\//i.test(error.message)) return "That did not go through. Nothing was marked complete.";
     return error.message.length > 180 ? `${error.message.slice(0, 180)}…` : error.message;
   }
   return "That did not go through. Nothing was marked complete.";
@@ -283,11 +307,18 @@ async function readInt(
 }
 
 /** The jetton wallet that belongs to an owner, asked from the token master. */
-export async function jettonWalletOf(tokenMaster: string, owner: string): Promise<string | null> {
+export async function jettonWalletOf(
+  tokenMaster: string,
+  owner: string,
+  verified = false,
+): Promise<string | null> {
   const master = parseAddress(tokenMaster);
   const ownerAddress = parseAddress(owner);
   if (!master || !ownerAddress) return null;
-  const wallet = stackAddresses(await runGetter(master, "get_wallet_address", [ownerAddress]))[0];
+  const stack = verified
+    ? await runGetterVerified(master, "get_wallet_address", [ownerAddress])
+    : await runGetter(master, "get_wallet_address", [ownerAddress]);
+  const wallet = stackAddresses(stack)[0];
   return wallet ? friendlyAddress(wallet) : null;
 }
 
@@ -337,8 +368,11 @@ export async function validateJettonMaster(candidate: string): Promise<JettonInf
   if (!address) throw new Error("That is not a TON address. Paste the full RISER jetton address.");
   let stack: StackValue[];
   try {
-    stack = await runGetter(address, "get_jetton_data");
-  } catch {
+    // Both readers must agree: this check gates a one-time config set,
+    // so a single lying reader must not be able to bless a fake jetton.
+    stack = await runGetterVerified(address, "get_jetton_data");
+  } catch (error) {
+    if (error instanceof Error && /readers/.test(error.message)) throw error;
     throw new Error(
       "That address did not answer as a jetton token. It looks like a wallet or another contract, not the RISER jetton master — nothing was sent.",
     );
@@ -588,6 +622,38 @@ function loadStored<T>(key: string): T | null {
   }
 }
 
+/**
+ * Stored rounds/proofs are this device's convenience copy, never truth:
+ * anything that does not match the exact shape (tampered storage, an
+ * older build) is discarded instead of being shown or claimed from.
+ */
+const HEX64 = /^[0-9a-fA-F]{64}$/;
+const DIGITS = /^\d+$/;
+function validPending(value: PendingRound | null): PendingRound | null {
+  if (!value || typeof value !== "object") return null;
+  if (typeof value.playerSeed !== "string" || !HEX64.test(value.playerSeed)) return null;
+  if (value.queryId != null && !DIGITS.test(String(value.queryId))) return null;
+  if (value.commitmentBefore != null && !HEX64.test(String(value.commitmentBefore))) return null;
+  if (!Number.isFinite(value.sentAt) || !Number.isFinite(value.stake)) return null;
+  return value;
+}
+function validVerification(value: RoundVerification | null): RoundVerification | null {
+  if (!value || typeof value !== "object") return null;
+  if (!DIGITS.test(String(value.queryId))) return null;
+  if (typeof value.beta !== "string" || !HEX64.test(value.beta)) return null;
+  for (const field of [value.commitmentBefore, value.reveal, value.playerSeed]) {
+    if (field != null && !HEX64.test(String(field))) return null;
+  }
+  return value;
+}
+function validStepProof(value: StepProof | null): StepProof | null {
+  if (!value || typeof value !== "object") return null;
+  if (typeof value.seed !== "string" || !HEX64.test(value.seed)) return null;
+  if (value.commitmentBefore != null && !HEX64.test(String(value.commitmentBefore))) return null;
+  if (![value.step, value.action, value.arg, value.game].every(Number.isFinite)) return null;
+  return value;
+}
+
 function storeValue(key: string, value: unknown) {
   try {
     if (value == null) window.localStorage.removeItem(key);
@@ -624,16 +690,74 @@ function payloadBase64(cell: Cell) {
   return btoa(binary);
 }
 
+let sendInFlight = false;
+
 async function sendMessage(to: string, tonAmount: string, cell: Cell) {
   if (!tonConnectUI) throw new Error("The wallet connection is still opening. Try again in a moment.");
+  // One wallet prompt at a time: a double tap (or two panels) must
+  // never queue a second identical deposit/lock/play behind the first
+  // for the player to approve by reflex.
+  if (sendInFlight) {
+    throw new Error("A wallet confirmation is already open. Finish that one first — nothing else was sent.");
+  }
+  const wantChain = NETWORK === "testnet" ? "-3" : "-239";
+  if (tonConnectUI.account && tonConnectUI.account.chain !== wantChain) {
+    throw new Error(`Your wallet is connected on the wrong network. Switch it to TON ${NETWORK}, reconnect, and try again — nothing was sent.`);
+  }
   const nano = parseUnits(tonAmount);
   if (nano == null) throw new Error("That TON amount does not read.");
-  await tonConnectUI.sendTransaction({
-    validUntil: Math.floor(Date.now() / 1000) + 300,
-    network: NETWORK === "testnet" ? "-3" : "-239",
-    from: tonConnectUI.account?.address,
-    messages: [{ address: to, amount: nano.toString(), payload: payloadBase64(cell) }],
-  });
+  sendInFlight = true;
+  try {
+    await tonConnectUI.sendTransaction({
+      validUntil: Math.floor(Date.now() / 1000) + 300,
+      network: wantChain,
+      from: tonConnectUI.account?.address,
+      messages: [{ address: to, amount: nano.toString(), payload: payloadBase64(cell) }],
+    });
+  } finally {
+    sendInFlight = false;
+  }
+}
+
+/**
+ * House config re-read with both readers agreeing, for signing-time
+ * decisions. Returns owner/keeper/token/houseJettonWallet/dead exactly
+ * as houseData lays them out (see refresh).
+ */
+async function readHouseConfigVerified(): Promise<{
+  owner: string | null;
+  keeper: string | null;
+  token: string | null;
+  houseJettonWallet: string | null;
+  dead: string | null;
+}> {
+  const house = houseAddress();
+  if (!house) throw new Error("The house is not deployed on TON yet, so there is nowhere to send this.");
+  const read = cursor(await runGetterVerified(house, "houseData"));
+  const owner = read.address();
+  const keeper = read.address();
+  const tokenSet = read.int() !== 0n;
+  const token = read.address();
+  const walletSet = read.int() !== 0n;
+  const houseJettonWallet = read.address();
+  const deadSet = read.int() !== 0n;
+  const dead = read.address();
+  return {
+    owner: owner ? friendlyAddress(owner) : null,
+    keeper: keeper ? friendlyAddress(keeper) : null,
+    token: tokenSet && token ? friendlyAddress(token) : null,
+    houseJettonWallet: walletSet && houseJettonWallet ? friendlyAddress(houseJettonWallet) : null,
+    dead: deadSet && dead ? friendlyAddress(dead) : null,
+  };
+}
+
+/** Owner-only sends re-check ownership against both readers first. */
+async function assertVerifiedOwner(account: string | null) {
+  const config = await readHouseConfigVerified();
+  if (!account || !sameAddress(account, config.owner)) {
+    throw new Error("Only the house owner wallet can do this, and the connected wallet is not the owner both readers report. Nothing was sent.");
+  }
+  return config;
 }
 
 function sleep(ms: number) {
@@ -708,10 +832,11 @@ export const useFloor = create<FloorState>((set, get) => ({
   chainActive: null,
   nextChainSet: null,
   nextReveals: null,
+  paused: null,
   pendingCount: null,
   deadPending: null,
-  pendingRound: loadStored<PendingRound>(PENDING_KEY),
-  lastVerification: loadStored<RoundVerification>(VERIFY_KEY),
+  pendingRound: validPending(loadStored<PendingRound>(PENDING_KEY)),
+  lastVerification: validVerification(loadStored<RoundVerification>(VERIFY_KEY)),
   sessionCount: null,
   lockedTotal: null,
   totalWeighted: null,
@@ -723,7 +848,7 @@ export const useFloor = create<FloorState>((set, get) => ({
   claimable: null,
   weighted: null,
   lottery: null,
-  stepProof: loadStored<StepProof>(STEP_KEY),
+  stepProof: validStepProof(loadStored<StepProof>(STEP_KEY)),
   houseJettonWallet: null,
   houseRead: HOUSE_ADDRESS ? "reading" : "not-deployed",
   notice: { tone: "idle", text: "" },
@@ -814,6 +939,7 @@ export const useFloor = create<FloorState>((set, get) => ({
       chainActive: null,
       nextChainSet: null,
       nextReveals: null,
+      paused: null,
       pendingCount: null,
       deadPending: null,
       sessionCount: null,
@@ -923,6 +1049,7 @@ export const useFloor = create<FloorState>((set, get) => ({
           read.int(); // lotteryRound
           read.int(); // lotteryState
           read.int(); // lotteryTotalScrolls
+          try { next.paused = read.int() !== 0n; } catch { next.paused = false; }
         } catch { /* older house shape */ }
       } catch {
         await readHouseByGetters(house, next);
@@ -992,7 +1119,7 @@ export const useFloor = create<FloorState>((set, get) => ({
     await houseMessage(
       get,
       set,
-      "Take RISER out of the house bank into your wallet. Money set aside for rounds still playing stays in the bank. The 0.02 GRAM attached is gas only — your wallet preview shows just that GRAM leg; the RISER leg moves inside the house, from its jetton wallet to yours.",
+      `Take ${formatUnits(units)} RISER out of the house bank into your wallet. Money set aside for rounds still playing stays in the bank. The 0.02 GRAM attached is gas only — your wallet preview shows just that GRAM leg; the RISER leg moves inside the house, from its jetton wallet to yours.`,
       "0.02",
       beginCell().storeUint(OPCODES.OwnerWithdrawBank, 32).storeCoins(units).endCell(),
     );
@@ -1007,7 +1134,7 @@ export const useFloor = create<FloorState>((set, get) => ({
     await houseMessage(
       get,
       set,
-      "Take TON out of the house into your wallet. At least 0.1 TON always stays in the house for gas.",
+      `Take ${formatUnits(units)} TON out of the house into your wallet. At least 0.1 TON always stays in the house for gas.`,
       "0.05",
       beginCell().storeUint(OPCODES.OwnerWithdrawTon, 32).storeCoins(units).endCell(),
     );
@@ -1022,7 +1149,7 @@ export const useFloor = create<FloorState>((set, get) => ({
     await houseMessage(
       get,
       set,
-      "Withdraw from the vault to your wallet. The 0.02 GRAM attached is gas only; the RISER leg moves inside the house to your jetton wallet.",
+      `Withdraw ${formatUnits(units)} RISER from the vault to your wallet. The 0.02 GRAM attached is gas only; the RISER leg moves inside the house to your jetton wallet.`,
       "0.02",
       beginCell().storeUint(OPCODES.Withdraw, 32).storeCoins(units).endCell(),
     );
@@ -1034,12 +1161,26 @@ export const useFloor = create<FloorState>((set, get) => ({
       set({ notice: { tone: "err", text: "That is not a TON address. Paste the full RISER jetton address." } });
       return;
     }
-    const forbidden = forbiddenConfigAddress(address, get().account, get().keeper);
+    const forbidden =
+      forbiddenConfigAddress(address, get().account, get().keeper) ??
+      (sameAddress(address.toRawString(), get().dead) ? "the dead wallet" : null) ??
+      (sameAddress(address.toRawString(), get().houseJettonWallet)
+        ? "the house jetton wallet"
+        : null);
     if (forbidden) {
       set({
         notice: {
           tone: "err",
           text: `That is ${forbidden}, not the RISER jetton. Paste the jetton master address — nothing was sent.`,
+        },
+      });
+      return;
+    }
+    if (RISER_TOKEN_ADDRESS && !sameAddress(address.toRawString(), RISER_TOKEN_ADDRESS)) {
+      set({
+        notice: {
+          tone: "err",
+          text: "That is not the RISER token this site is pinned to, so it was not set. Paste the pinned RISER jetton master address.",
         },
       });
       return;
@@ -1051,10 +1192,16 @@ export const useFloor = create<FloorState>((set, get) => ({
       set({ notice: { tone: "err", text: failText(error) } });
       return;
     }
+    try {
+      await assertVerifiedOwner(get().account);
+    } catch (error) {
+      set({ notice: { tone: "err", text: failText(error) } });
+      return;
+    }
     await houseMessage(
       get,
       set,
-      "Set the RISER jetton address on the house.",
+      `Set the RISER jetton address on the house to ${friendlyAddress(address)}. Your wallet preview shows only the house and the gas — check this address character for character before approving.`,
       "0.05",
       beginCell().storeUint(OPCODES.SetToken, 32).storeAddress(address).endCell(),
     );
@@ -1066,10 +1213,36 @@ export const useFloor = create<FloorState>((set, get) => ({
       set({ notice: { tone: "err", text: "That is not a TON address. Paste the full dead wallet address." } });
       return;
     }
+    // The dead wallet receives the 15% burn cut. The contract only
+    // refuses the house itself, so this desk refuses every address
+    // that would quietly un-burn it: your own/owner wallet (the cut
+    // would come back to you), the keeper, the token, and the house
+    // jetton wallet (the cut would recycle into the house).
+    const forbidden =
+      forbiddenConfigAddress(address, get().account, get().keeper) ??
+      (sameAddress(address.toRawString(), get().token) ? "the RISER token itself" : null) ??
+      (sameAddress(address.toRawString(), get().houseJettonWallet)
+        ? "the house jetton wallet"
+        : null);
+    if (forbidden) {
+      set({
+        notice: {
+          tone: "err",
+          text: `That is ${forbidden}, not a dead wallet — the 15% burn cut would not be burned. Use a burn address nobody controls. Nothing was sent.`,
+        },
+      });
+      return;
+    }
+    try {
+      await assertVerifiedOwner(get().account);
+    } catch (error) {
+      set({ notice: { tone: "err", text: failText(error) } });
+      return;
+    }
     await houseMessage(
       get,
       set,
-      "Set the dead wallet.",
+      `Set the dead wallet to ${friendlyAddress(address)}. 15% of every net loss will be sent there to burn. Your wallet preview shows only the house and the gas — check this address character for character before approving.`,
       "0.05",
       beginCell().storeUint(OPCODES.SetDeadWallet, 32).storeAddress(address).endCell(),
     );
@@ -1093,11 +1266,22 @@ export const useFloor = create<FloorState>((set, get) => ({
     }
     // The one correct value is whatever the token says the house's
     // jetton wallet is. Anything else would strand every deposit.
-    const token = get().token;
-    if (token && HOUSE_ADDRESS) {
-      set({ notice: { tone: "pending", text: "Checking that wallet against the RISER token…" } });
+    // The token comes from the both-readers house config, never only
+    // from a possibly stale screen read, and no token = no set.
+    set({ notice: { tone: "pending", text: "Checking that wallet against the RISER token…" } });
+    {
       try {
-        const expected = await jettonWalletOf(token, HOUSE_ADDRESS);
+        const config = await assertVerifiedOwner(get().account);
+        if (!config.token) {
+          set({
+            notice: {
+              tone: "err",
+              text: "Set the RISER token first — the house jetton wallet comes from that token. Nothing was sent.",
+            },
+          });
+          return;
+        }
+        const expected = await jettonWalletOf(config.token, HOUSE_ADDRESS, true);
         if (!expected || !sameAddress(address.toRawString(), expected)) {
           set({
             notice: {
@@ -1107,11 +1291,11 @@ export const useFloor = create<FloorState>((set, get) => ({
           });
           return;
         }
-      } catch {
+      } catch (error) {
         set({
           notice: {
             tone: "err",
-            text: "The RISER token could not be read just now, so the wallet was not set. Try again in a few seconds.",
+            text: failText(error),
           },
         });
         return;
@@ -1120,7 +1304,7 @@ export const useFloor = create<FloorState>((set, get) => ({
     await houseMessage(
       get,
       set,
-      "Set the house jetton wallet.",
+      `Set the house jetton wallet to ${friendlyAddress(address)}. This locks the token and wallet forever. Your wallet preview shows only the house and the gas — check this address character for character before approving.`,
       "0.05",
       beginCell().storeUint(OPCODES.SetHouseJettonWallet, 32).storeAddress(address).endCell(),
     );
@@ -1144,12 +1328,72 @@ export const useFloor = create<FloorState>((set, get) => ({
       set({ notice: { tone: "err", text: "That is the house jetton wallet, not a keeper wallet. Nothing was sent." } });
       return;
     }
+    if (sameAddress(address.toRawString(), get().dead)) {
+      set({ notice: { tone: "err", text: "That is the dead wallet, not a keeper wallet — nobody could reveal rounds from it. Nothing was sent." } });
+      return;
+    }
+    try {
+      await assertVerifiedOwner(get().account);
+    } catch (error) {
+      set({ notice: { tone: "err", text: failText(error) } });
+      return;
+    }
     await houseMessage(
       get,
       set,
-      "Set the keeper wallet. The keeper reveals the house secret for each round, so only set a wallet you control.",
+      `Set the keeper wallet to ${friendlyAddress(address)}. The keeper reveals the house secret for each round, so only set a wallet you control. Your wallet preview shows only the house and the gas — check this address character for character before approving.`,
       "0.05",
       beginCell().storeUint(OPCODES.SetKeeper, 32).storeAddress(address).endCell(),
+    );
+  },
+
+  commitChain: async (commitmentHex, reveals, force) => {
+    const text = commitmentHex.trim().replace(/^0x/i, "");
+    if (!/^[0-9a-fA-F]{64}$/.test(text) || /^0+$/.test(text)) {
+      set({ notice: { tone: "err", text: "Paste the full 64-character prepared commitment from the keeper health page. Nothing was sent." } });
+      return;
+    }
+    if (!Number.isInteger(reveals) || reveals < 1 || reveals > 100000) {
+      set({ notice: { tone: "err", text: "Reveals must be a whole number from 1 to 100,000 — copy it from the keeper health page. Nothing was sent." } });
+      return;
+    }
+    try {
+      await assertVerifiedOwner(get().account);
+    } catch (error) {
+      set({ notice: { tone: "err", text: failText(error) } });
+      return;
+    }
+    const body = beginCell()
+      .storeUint(OPCODES.CommitChain, 32)
+      .storeUint(BigInt(`0x${text}`), 256)
+      .storeUint(reveals, 32);
+    if (force) body.storeBit(true);
+    await houseMessage(
+      get,
+      set,
+      force
+        ? `Force-commit this fairness chain (${reveals.toLocaleString()} reveals) and drop any queued next chain. Only do this when no round is pending — it is the leak-recovery path. Check the commitment character for character against the keeper health page before approving.`
+        : `Commit this fairness chain (${reveals.toLocaleString()} reveals). It becomes live now if no chain is running, otherwise it queues as the next chain. Check the commitment character for character against the keeper health page before approving.`,
+      "0.05",
+      body.endCell(),
+    );
+  },
+
+  setPaused: async (paused) => {
+    try {
+      await assertVerifiedOwner(get().account);
+    } catch (error) {
+      set({ notice: { tone: "err", text: failText(error) } });
+      return;
+    }
+    await houseMessage(
+      get,
+      set,
+      paused
+        ? "Pause new rounds and entries. Rounds already pending still settle normally; nobody new can bet until you unpause. Use this first if a chain secret may have leaked."
+        : "Unpause the house. New rounds and entries open again.",
+      "0.05",
+      beginCell().storeUint(OPCODES.SetPaused, 32).storeBit(paused).endCell(),
     );
   },
 
@@ -1252,8 +1496,12 @@ export const useFloor = create<FloorState>((set, get) => ({
       set({ notice: { tone: "err", text: `Your vault needs ${formatUnits(escrow)} RISER for this hand. Deposit first, then play.` } });
       return false;
     }
+    if (get().paused) {
+      set({ notice: { tone: "err", text: "The house is paused right now — no new rounds until the owner unpauses it. Rounds already pending still settle." } });
+      return false;
+    }
     if (!get().chainCommitment || get().chainActive === false || (get().revealsLeft ?? 0) <= (get().pendingCount ?? 0)) {
-      set({ notice: { tone: "err", text: "House is preparing the next fairness chain. Live hands open again as soon as it is committed." } });
+      set({ notice: { tone: "err", text: "House is preparing the next fairness chain. Live hands open again as soon as the owner commits it." } });
       return false;
     }
     // The bank must cover this hand's maximum payout on top of what is
@@ -1284,6 +1532,7 @@ export const useFloor = create<FloorState>((set, get) => ({
     let commitmentBefore = get().chainCommitment;
     try { commitmentBefore = (await readChainCommitment(house)) ?? commitmentBefore; } catch { /* last good */ }
     const proof: StepProof = {
+      account,
       sessionId: null,
       step: table === "mines" ? 0 : 1,
       action: ACTION.Deal,
@@ -1341,6 +1590,7 @@ export const useFloor = create<FloorState>((set, get) => ({
     let commitmentBefore = get().chainCommitment;
     try { commitmentBefore = (await readChainCommitment(house)) ?? commitmentBefore; } catch { /* last good */ }
     const proof: StepProof = {
+      account,
       sessionId: session.id,
       step: immediate ? session.step : session.step + 1,
       action,
@@ -1482,24 +1732,70 @@ export const useFloor = create<FloorState>((set, get) => ({
   },
 
   tithe: async (paidScrolls) => {
-    if (!Number.isInteger(paidScrolls) || paidScrolls < 5) {
-      set({ notice: { tone: "err", text: "A tithe prepays at least 5 scrolls (0.05 RISER)." } });
+    if (!Number.isInteger(paidScrolls) || paidScrolls < TITHE_MIN_PAID || paidScrolls > TITHE_MAX_PAID) {
+      set({
+        notice: {
+          tone: "err",
+          text: `A tithe prepays a whole number of scrolls from ${TITHE_MIN_PAID} to ${TITHE_MAX_PAID.toLocaleString()} (0.05 to 10,000 RISER).`,
+        },
+      });
       return false;
     }
+    // The keeper wallet may never enter the lottery (it knows the draw
+    // secrets), so scrolls tithed from it could never be spent, moved or
+    // refunded. Stop it here instead of stranding them.
+    if (sameAddress(get().account, get().keeper)) {
+      set({
+        notice: {
+          tone: "err",
+          text: "This is the keeper wallet. It is not allowed to enter the lottery, so scrolls tithed from it could never be used. Connect a different wallet to tithe — nothing was sent.",
+        },
+      });
+      return false;
+    }
+    await get().refreshV4();
     const cost = BigInt(paidScrolls) * 10_000_000n;
     if (get().vaultRaw == null || BigInt(get().vaultRaw as string) < cost) {
       set({ notice: { tone: "err", text: `Your vault needs ${formatUnits(cost)} RISER for this tithe. Deposit first.` } });
       return false;
     }
+    const received = titheReceived(paidScrolls);
+    const before = BigInt(get().scrolls ?? "0");
     const sent = await houseMessage(
       get, set,
-      `Tithe ${paidScrolls} scrolls for ${formatUnits(cost)} RISER from your vault. The RISER fills the lottery pot now, and the bonus scrolls wait in your wallet until you enter them. Tithe scrolls are not refundable.`,
+      `Tithe ${paidScrolls.toLocaleString()} paid scrolls for ${formatUnits(cost)} RISER from your vault, and receive ${received.toLocaleString()} tithe scrolls. The RISER fills the lottery pot straight away. Your scrolls are recorded at the house under your wallet address (they do not appear as a token in your wallet app), they never expire, and they can only be entered in the holy lottery — they cannot be sent to another wallet or refunded. Your wallet also sends 0.05 GRAM for network and house costs; that part is not returned.`,
       "0.05",
       beginCell().storeUint(OPCODES.Tithe, 32).storeUint(BigInt(paidScrolls), 64).endCell(),
       { sleepMs: 2500 },
     );
-    if (sent) await get().refreshV4();
-    return sent;
+    if (!sent) return false;
+    // Wallet confirmation only means the message was sent. Poll the
+    // house until the new scroll balance actually reads back, like the
+    // lock flow — one early refresh can still show the old balance and
+    // make a landed tithe look lost.
+    set({ notice: { tone: "pending", text: "Sent. Waiting for the house to record your tithe scrolls on TON…" } });
+    for (let i = 0; i < 20; i += 1) {
+      await get().refreshV4();
+      const now = BigInt(get().scrolls ?? "0");
+      if (now >= before + BigInt(received)) {
+        await get().refresh();
+        set({
+          notice: {
+            tone: "ok",
+            text: `Tithe recorded on TON — you received ${received.toLocaleString()} scrolls and now hold ${now.toLocaleString()}. Enter them above with the “Tithe scrolls” choice whenever you like; they do not expire.`,
+          },
+        });
+        return true;
+      }
+      await sleep(3000);
+    }
+    set({
+      notice: {
+        tone: "err",
+        text: "Your wallet sent it, but the house has not shown the new scrolls after a minute. Refresh and check your tithe scroll balance before sending again, or you may tithe twice.",
+      },
+    });
+    return false;
   },
 
   lotteryEnter: async (scrolls, mode) => {
@@ -1507,6 +1803,20 @@ export const useFloor = create<FloorState>((set, get) => ({
       set({ notice: { tone: "err", text: "Enter a whole number of scrolls, at least 1." } });
       return false;
     }
+    if (!Number.isInteger(mode) || mode < 0 || mode > 3) {
+      set({ notice: { tone: "err", text: "Choose how to enter first: pay, burn, faith, or tithe scrolls." } });
+      return false;
+    }
+    if (sameAddress(get().account, get().keeper)) {
+      set({
+        notice: {
+          tone: "err",
+          text: "This is the keeper wallet. It knows the draw secrets, so the house does not let it enter the lottery. Connect a different wallet — nothing was sent.",
+        },
+      });
+      return false;
+    }
+    await get().refreshV4();
     if (get().lottery && get().lottery?.state !== 0) {
       set({ notice: { tone: "err", text: "This round is closed and the draw is queued. Entries open again for the next round." } });
       return false;
@@ -1530,15 +1840,51 @@ export const useFloor = create<FloorState>((set, get) => ({
       `Spend ${scrolls} faith — the pot does not rise`,
       `Enter ${scrolls} of your tithe scrolls — the pot was already filled when you tithed`,
     ][mode];
+    const beforeMine = BigInt(get().lottery?.myScrolls ?? "0");
+    const beforeRound = get().lottery?.round ?? null;
     const sent = await houseMessage(
       get, set,
-      `${how}. Each scroll is one chance in this round's draw.`,
+      `${how}. Each scroll is one chance in this round's draw, and entered scrolls are used up by the draw — win or lose, they do not come back. Your wallet also sends 0.05 GRAM for network and house costs; that part is not returned.`,
       "0.05",
       beginCell().storeUint(OPCODES.LotteryEnter, 32).storeUint(BigInt(scrolls), 64).storeUint(mode, 8).endCell(),
       { sleepMs: 2500 },
     );
-    if (sent) await get().refreshV4();
-    return sent;
+    if (!sent) return false;
+    // Poll until the entry reads back from the house (same reason as
+    // the tithe/lock flows): one early refresh can miss it.
+    set({ notice: { tone: "pending", text: "Sent. Waiting for the house to record your entry on TON…" } });
+    for (let i = 0; i < 20; i += 1) {
+      await get().refreshV4();
+      const lot = get().lottery;
+      const mine = BigInt(lot?.myScrolls ?? "0");
+      if (lot && beforeRound != null && lot.round !== beforeRound) {
+        set({
+          notice: {
+            tone: "ok",
+            text: `That round has already been drawn and round ${lot.round} is open. Check the last-draw line above for the result.`,
+          },
+        });
+        return true;
+      }
+      if (mine >= beforeMine + BigInt(scrolls)) {
+        await get().refresh();
+        set({
+          notice: {
+            tone: "ok",
+            text: `Entry recorded on TON — you now hold ${mine.toLocaleString()} scrolls in round ${lot?.round ?? ""}. Tithe scrolls left: ${get().scrolls ?? "reading"}.`,
+          },
+        });
+        return true;
+      }
+      await sleep(3000);
+    }
+    set({
+      notice: {
+        tone: "err",
+        text: "Your wallet sent it, but the house has not shown your entry after a minute. Refresh and check your scrolls in this round before sending again, or you may enter twice.",
+      },
+    });
+    return false;
   },
 
   closeLottery: async () => {
@@ -1567,6 +1913,10 @@ export const useFloor = create<FloorState>((set, get) => ({
       set({ notice: { tone: "err", text: "Enter a RISER stake greater than zero." } });
       return null;
     }
+    if (get().paused) {
+      set({ notice: { tone: "err", text: "The house is paused right now — no new rounds until the owner unpauses it. Rounds already pending still settle." } });
+      return null;
+    }
     if (
       !get().chainCommitment ||
       get().chainActive === false ||
@@ -1575,7 +1925,7 @@ export const useFloor = create<FloorState>((set, get) => ({
       set({
         notice: {
           tone: "err",
-          text: "House is preparing the next fairness chain. Live rounds open again as soon as it is committed.",
+          text: "House is preparing the next fairness chain. Live rounds open again as soon as the owner commits it.",
         },
       });
       return null;
@@ -1620,7 +1970,7 @@ export const useFloor = create<FloorState>((set, get) => ({
     set({
       notice: {
         tone: "pending",
-        text: "Confirm the round in your wallet. 0.005 GRAM network fee, unused part returned. The stake itself comes out of your vault in RISER.",
+        text: `Confirm the round in your wallet: ${formatUnits(stakeUnits)} RISER stake from your vault. 0.005 GRAM network fee, unused part returned. Your wallet preview shows only the house and that fee — the stake moves inside the house.`,
       },
     });
     try {
@@ -1632,6 +1982,7 @@ export const useFloor = create<FloorState>((set, get) => ({
 
     const sentAt = Date.now();
     const pending: PendingRound = {
+      account,
       queryId: null,
       deadline: Math.floor(sentAt / 1000) + REVEAL_TIMEOUT_SECONDS,
       playerSeed: uint256Hex(playerSeed),
@@ -1721,12 +2072,14 @@ export const useFloor = create<FloorState>((set, get) => ({
             }
           }
         }
+        // Ours only if the seed the house settled with is the seed
+        // this browser sent. A reader returning a different seed (with
+        // a matching beta/reveal of its own invention) must not be
+        // adopted as this round's proof.
         const ours =
           last != null &&
           (before == null || last.queryId !== before) &&
-          (last.playerSeed == null ||
-            last.playerSeed === playerSeed ||
-            get().pendingRound?.queryId === last.queryId.toString());
+          last.playerSeed === playerSeed;
         if (last && ours) {
           const timedOut = last.timedOut;
           const revealHex =
@@ -1746,7 +2099,7 @@ export const useFloor = create<FloorState>((set, get) => ({
                   ? null
                   : latestCommitment,
             reveal: revealHex,
-            playerSeed: uint256Hex(last.playerSeed ?? playerSeed),
+            playerSeed: uint256Hex(playerSeed),
             beta: uint256Hex(last.beta),
             payout: formatUnits(last.payout),
             player: account,
@@ -1855,10 +2208,43 @@ async function jettonMove(
     set({ notice: { tone: "err", text: "RISER is not set on the house yet, so RISER cannot move yet." } });
     return;
   }
-  set({ notice: { tone: "pending", text: `${label} Finding your RISER jetton wallet.` } });
+  set({ notice: { tone: "pending", text: `${label} Confirming the RISER token and your jetton wallet with two independent readers.` } });
   try {
-    const wallet = await jettonWalletOf(token, account);
+    // Signing-time trust: the token this transfer moves and the
+    // jetton wallet it is sent to both come from network reads. A
+    // single lying reader could name a different token (or point at
+    // your wallet for a more valuable jetton) and the wallet prompt
+    // would carry that substitution. So: house config from both
+    // readers agreeing, the pinned token when one is set, the wallet
+    // derived from that token by both readers, and that wallet's own
+    // data confirming it belongs to you and to this token.
+    const config = await readHouseConfigVerified();
+    if (!config.token || !sameAddress(config.token, token)) {
+      throw new Error("The RISER token on the house could not be confirmed just now, so nothing was sent. Refresh and try again.");
+    }
+    if (RISER_TOKEN_ADDRESS && !sameAddress(config.token, RISER_TOKEN_ADDRESS)) {
+      throw new Error("The token set on the house is not the RISER token this site is pinned to, so nothing was sent. Do not deposit until the house token is checked.");
+    }
+    const wallet = await jettonWalletOf(config.token, account, true);
     if (!wallet) throw new Error("Your RISER jetton wallet could not be found from the token address.");
+    const walletAddress = parseAddress(wallet);
+    if (!walletAddress) throw new Error("Your RISER jetton wallet could not be read, so nothing was sent.");
+    let walletData: StackValue[];
+    try {
+      walletData = await runGetterVerified(walletAddress, "get_wallet_data");
+    } catch {
+      throw new Error("Your RISER jetton wallet could not be confirmed by two readers. Check this wallet actually holds RISER, then try again — nothing was sent.");
+    }
+    const walletOwner = stackAddresses(walletData)[0];
+    const walletMaster = stackAddresses(walletData)[1];
+    if (
+      !walletOwner ||
+      !walletMaster ||
+      !sameAddress(walletOwner.toRawString(), account) ||
+      !sameAddress(walletMaster.toRawString(), config.token)
+    ) {
+      throw new Error("That jetton wallet does not belong to you and the RISER token, so nothing was sent. Do not sign a transfer from it.");
+    }
     const forwardPayload = beginCell().storeUint(tag, 32).endCell();
     const cell = beginCell()
       .storeUint(OPCODES.JettonTransfer, 32)
@@ -1873,7 +2259,7 @@ async function jettonMove(
     set({
       notice: {
         tone: "pending",
-        text: `${label} Confirm it in your wallet. It carries 0.15 TON for gas, and 0.05 TON is forwarded to the house.`,
+        text: `${label} ${formatUnits(units)} RISER to the house. Confirm it in your wallet — check the wallet preview names RISER and this amount. It carries 0.15 TON for gas, and 0.05 TON is forwarded to the house.`,
       },
     });
     await sendMessage(wallet, "0.15", cell);

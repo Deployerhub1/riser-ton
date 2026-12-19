@@ -12,9 +12,14 @@ const SECRET_FIELD = /mnemonic|secret|private|chain_?key|reveal_?value|player_?s
 const SECRET_FIELD_EXACT = /^(reveal|seed|token|password|auth)$/i;
 
 function scrub(fields) {
+  if (Array.isArray(fields)) return fields.map((v) => scrub(v));
+  if (!fields || typeof fields !== 'object') return fields;
   const out = {};
-  for (const [k, v] of Object.entries(fields ?? {})) {
-    out[k] = SECRET_FIELD.test(k) || SECRET_FIELD_EXACT.test(k) ? '[redacted]' : v;
+  for (const [k, v] of Object.entries(fields)) {
+    out[k] =
+      SECRET_FIELD.test(k) || SECRET_FIELD_EXACT.test(k)
+        ? '[redacted]'
+        : scrub(v);
   }
   return out;
 }

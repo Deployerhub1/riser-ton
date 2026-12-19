@@ -19,6 +19,17 @@ export const HOUSE_ADDRESS: string = (import.meta.env.VITE_HOUSE_ADDRESS ?? "").
 export const OWNER_ADDRESS: string = (import.meta.env.VITE_OWNER_ADDRESS ?? "").trim();
 
 /**
+ * Optional pin for the real RISER jetton master (mainnet launch:
+ * set this). When set, deposits/funding and SetToken refuse any other
+ * token address, so even a house read that names a different token
+ * cannot route a jetton transfer through a look-alike. Unset on
+ * testnet, where the rehearsal token is created per owner wallet.
+ */
+export const RISER_TOKEN_ADDRESS: string = (
+  import.meta.env.VITE_RISER_TOKEN_ADDRESS ?? ""
+).trim();
+
+/**
  * The keeper bot wallet that reveals each round. Shown on the House desk
  * with funding/SetKeeper steps while no fairness chain is committed.
  * Override with VITE_KEEPER_ADDRESS when the bot wallet changes.
@@ -62,7 +73,7 @@ export const OPCODES = {
   Play: 0x52495305,
   OwnerWithdrawBank: 0x52495307,
   OwnerWithdrawTon: 0x52495308,
-  /** Commit a fresh fairness chain. Owner or keeper. */
+  /** Commit a fresh fairness chain. OWNER only — keeper prepares, owner commits. */
   CommitChain: 0x52495309,
   /** Settle a round/step the house did not reveal in time, at max payout. Anyone. */
   TimeoutSettle: 0x5249530b,
@@ -84,6 +95,9 @@ export const OPCODES = {
   DistributeStakerPot: 0x52495315, // {} anyone; fold undistributed share in
   // Chapel
   Tithe: 0x52495316, //           {paidScrolls:uint64} at least 5, 0.01 RISER each
+  SetPaused: 0x52495319, // {paused:bool} owner only; blocks new entries
+  OwnerWithdrawBuyback: 0x5249531a, // {amount:coins} owner; buyback pot -> owner
+  CleanupLottery: 0x5249531b, // {fromId:uint64, count:uint16} delete old-round entries
   LotteryEnter: 0x52495317, //    {scrolls:uint64, mode:uint8} 0 pay 1 burn 2 faith 3 tithe
   CloseLottery: 0x52495318, //    {} owner or keeper; queues the draw reveal
   /** Forward payload tag inside a jetton transfer that deposits into the vault. */
@@ -262,5 +276,7 @@ export function sameAddress(a: string | null | undefined, b: string | null | und
 }
 
 export function explorerAddressUrl(address: string) {
-  return `${EXPLORER}/${address}`;
+  // Address strings can come from a network reader; never let one
+  // break out of the explorer path segment.
+  return `${EXPLORER}/${encodeURIComponent(address)}`;
 }

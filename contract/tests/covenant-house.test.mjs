@@ -192,7 +192,7 @@ async function setup({
       revealsLeft: s.readNumber(), totalReveals: s.readNumber(),
       nextSet: s.readBoolean(), nextCommitment: s.readBigNumber(),
       nextReveals: s.readNumber(), pendingCount: s.readNumber(),
-      headNonce: s.readBigNumber(),
+      headNonce: s.readBigNumber(), paused: s.readBoolean(),
     };
   };
   ctx.notify = (from, amount, tag, style = 'raw', via = jettonWallet) => {
@@ -229,13 +229,13 @@ async function setup({
     }
     throw new Error('no seed found');
   };
-  ctx.commitRaw = (commitment, reveals, via = keeper, force = undefined) => {
+  ctx.commitRaw = (commitment, reveals, via = owner, force = undefined) => {
     const b = beginCell().storeUint(OP.CommitChain, 32)
       .storeUint(commitment, 256).storeUint(reveals, 32);
     if (force !== undefined) b.storeBit(force);
     return ctx.send(via, toNano('0.05'), b.endCell());
   };
-  ctx.commitChain = async (chainObj, via = keeper, force = undefined) => {
+  ctx.commitChain = async (chainObj, via = owner, force = undefined) => {
     const res = await ctx.commitRaw(chainObj.commitment, chainObj.reveals.length, via, force);
     if (ctx.exitCode(res) === 0 && !ctx.chain) ctx.chain = { ...chainObj, idx: 0 };
     return res;
@@ -281,7 +281,7 @@ async function setup({
       beginCell().storeUint(OP.SetKeeper, 32).storeAddress(keeper.address).endCell()));
     if (commit) {
       const chainObj = buildChain(chainLength, tailSecret);
-      ctx.ok(await ctx.commitChain(chainObj, keeperIsOwner ? owner : keeper));
+      ctx.ok(await ctx.commitChain(chainObj, owner));
     }
   }
   return ctx;
@@ -381,7 +381,8 @@ test('withdraw sends jetton transfer (0.02 TON) and deducts vault', async () => 
   assert.ok(tx.inMessage.info.value.coins <= toNano('0.02')
     && tx.inMessage.info.value.coins > toNano('0.019'), 'jetton msg attaches 0.02 TON');
   const s = tx.inMessage.body.beginParse();
-  s.loadUint(32); s.loadUint(64);
+  s.loadUint(32);
+  assert.equal(s.loadUintBig(64) >> 56n, 1n); // OUT_VAULT kind (bounce recredit)
   assert.equal(s.loadCoins(), 123n * TOK);
   assert.ok(s.loadAddress().equals(c.player.address));
   assert.ok(s.loadAddress().equals(c.address));
@@ -674,7 +675,8 @@ test('owner withdraw bank: happy path sends jettons to owner, deducts bank', asy
   assert.ok(tx.inMessage.info.value.coins <= toNano('0.02')
     && tx.inMessage.info.value.coins > toNano('0.019'), 'jetton msg attaches 0.02 TON');
   const s = tx.inMessage.body.beginParse();
-  s.loadUint(32); s.loadUint(64);
+  s.loadUint(32);
+  assert.equal(s.loadUintBig(64) >> 56n, 2n); // OUT_BANK kind
   assert.equal(s.loadCoins(), 400n * TOK);
   assert.ok(s.loadAddress().equals(c.owner.address));
   c.fails(await c.send(c.owner, toNano('0.05'),
@@ -778,7 +780,7 @@ test('playerSeed mixing changes beta for the same reveal', async () => {
 test('rotation: pre-commit next while active, auto-activate on exhaustion', async () => {
   const c = await setup({ chainLength: 2 });
   const next = buildChain(3);
-  c.ok(await c.commitRaw(next.commitment, 3, c.keeper));
+  c.ok(await c.commitRaw(next.commitment, 3, c.owner));
   let cd = await c.chainData();
   assert.equal(cd.nextSet, true);
   assert.equal(cd.nextCommitment, next.commitment);
@@ -788,7 +790,7 @@ test('rotation: pre-commit next while active, auto-activate on exhaustion', asyn
   assert.equal((await c.get('nextChainSet')).readBoolean(), true);
   // a second pre-commit is rejected, not silently overwritten
   const third = buildChain(5);
-  c.fails(await c.commitRaw(third.commitment, 5, c.keeper), 123);
+  c.fails(await c.commitRaw(third.commitment, 5, c.owner), 123);
   // exhaust the old chain
   c.ok(await c.play(GAME.Dice, 0, 10n * TOK));
   c.ok(await c.reveal(1));
@@ -847,7 +849,7 @@ test('play rejected with no chain or no unreserved link; commit activates when i
   assert.equal((await c.chainData()).active, false);
   c.fails(await c.play(GAME.Dice, 0, 10n * TOK), 120); // no chain at all
   const one = buildChain(1);
-  c.ok(await c.commitChain(one, c.owner)); // owner-or-keeper; activates immediately
+  c.ok(await c.commitChain(one, c.owner)); // owner-only; activates immediately
   assert.equal((await c.chainData()).active, true);
   c.ok(await c.play(GAME.Dice, 0, 10n * TOK));
   c.fails(await c.play(GAME.Dice, 0, 10n * TOK), 120); // revealsLeft 1 !> pending 1
@@ -856,17 +858,19 @@ test('play rejected with no chain or no unreserved link; commit activates when i
   c.fails(await c.play(GAME.Dice, 0, 10n * TOK), 120);
   const two = buildChain(2);
   c.chain = null;
-  c.ok(await c.commitChain(two, c.keeper)); // exhausted + no pending -> active
+  c.fails(await c.commitChain(two, c.keeper), 100); // keeper key cannot author a chain
+  c.ok(await c.commitChain(two, c.owner)); // exhausted + no pending -> active
   c.ok(await c.play(GAME.Dice, 0, 10n * TOK));
   c.ok(await c.reveal(2));
 });
 
-test('CommitChain: owner-or-keeper only, zero commitment/reveals rejected, force rules', async () => {
+test('CommitChain: owner only (keeper cannot author a known chain), zero rejected, force rules', async () => {
   const c = await setup({ chainLength: 10 });
   const next = buildChain(4);
-  c.fails(await c.commitRaw(next.commitment, 4, c.player), 119);
-  c.fails(await c.commitRaw(0n, 4, c.keeper), 122);
-  c.fails(await c.commitRaw(next.commitment, 0, c.keeper), 122);
+  c.fails(await c.commitRaw(next.commitment, 4, c.player), 100);
+  c.fails(await c.commitRaw(next.commitment, 4, c.keeper), 100); // hot key cannot commit its own known chain
+  c.fails(await c.commitRaw(0n, 4, c.owner), 122);
+  c.fails(await c.commitRaw(next.commitment, 0, c.owner), 122);
   // force is owner-only and needs no pending rounds
   c.ok(await c.play(GAME.Dice, 0, 10n * TOK));
   c.fails(await c.commitRaw(next.commitment, 4, c.owner, true), 116); // pending exists
@@ -895,7 +899,8 @@ test('dead batch: >=10,000 RISER auto-flushes with 0.01 TON msg; FlushDead force
   assert.ok(tx.inMessage.info.value.coins <= toNano('0.01')
     && tx.inMessage.info.value.coins > toNano('0.009'), 'dead msg attaches 0.01 TON');
   const s = tx.inMessage.body.beginParse();
-  s.loadUint(32); s.loadUint(64);
+  s.loadUint(32);
+  assert.equal(s.loadUintBig(64) >> 56n, 3n); // OUT_DEAD kind
   assert.equal(s.loadCoins(), 15_000n * TOK);
   assert.ok(s.loadAddress().equals(c.deadWallet.address));
 
@@ -913,7 +918,8 @@ test('dead batch: >=10,000 RISER auto-flushes with 0.01 TON msg; FlushDead force
   const tx2 = c.outbound(res2, c.jettonWallet.address, OP.JettonTransfer);
   assert.ok(tx2);
   const s2 = tx2.inMessage.body.beginParse();
-  s2.loadUint(32); s2.loadUint(64);
+  s2.loadUint(32);
+  assert.equal(s2.loadUintBig(64) >> 56n, 3n); // OUT_DEAD kind
   assert.equal(s2.loadCoins(), 15n * TOK);
   assert.ok(s2.loadAddress().equals(c.deadWallet.address));
   c.fails(await c.send(c.owner, toNano('0.05'),
@@ -987,4 +993,37 @@ test('chain wrapper: buildChain links hash forward, betaFor is deterministic', (
   const args = { reveal: reveals[0], playerSeed: 42n, player, nonce: 1, game: 0, choice: 0 };
   assert.equal(betaFor(args), betaFor({ ...args })); // deterministic
   assert.notEqual(betaFor(args), betaFor({ ...args, nonce: 2 })); // nonce is bound in
+});
+
+test('pause: owner blocks new entries, reveal/timeout still drain, unpause reopens', async () => {
+  const c = await setup({ chainLength: 10 });
+  c.ok(await c.play(GAME.Dice, 0, 10n * TOK)); // pending before pause
+  const setPaused = (via, v) => c.send(via, toNano('0.05'),
+    beginCell().storeUint(OP.SetPaused, 32).storeBit(v).endCell());
+  c.fails(await setPaused(c.keeper, true), 100); // owner only
+  c.ok(await setPaused(c.owner, true));
+  assert.equal((await c.chainData()).paused, true);
+  c.fails(await c.play(GAME.Dice, 0, 10n * TOK), 144); // no new entries on a leaked chain
+  c.ok(await c.reveal(1)); // pending still drains at committed outcome
+  c.ok(await setPaused(c.owner, false));
+  c.ok(await c.play(GAME.Dice, 0, 10n * TOK));
+  c.ok(await c.reveal(2));
+});
+
+test('force-rotate drops queued next chain (leaked/garbage next cannot activate later)', async () => {
+  const c = await setup({ chainLength: 10 });
+  const queued = buildChain(4);
+  c.ok(await c.commitChain(queued, c.owner)); // queued as next
+  let cd = await c.chainData();
+  assert.equal(cd.nextSet, true);
+  assert.equal(cd.nextCommitment, queued.commitment);
+  const fresh = buildChain(6);
+  c.ok(await c.commitRaw(fresh.commitment, 6, c.owner, true)); // force, no pending
+  cd = await c.chainData();
+  assert.equal(cd.commitment, fresh.commitment);
+  assert.equal(cd.nextSet, false); // queued chain dropped, not kept
+  assert.equal(cd.nextCommitment, 0n);
+  c.chain = { ...fresh, idx: 0 };
+  c.ok(await c.play(GAME.Dice, 0, 10n * TOK));
+  c.ok(await c.reveal(1));
 });

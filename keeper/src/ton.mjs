@@ -3,7 +3,7 @@
 //
 // Contract interface (CovenantHouse.tolk v4, verified 2026-12-18):
 //   CommitChain op 0x52495309 { commitment: uint256, reveals: uint32 }
-//     owner-or-keeper; queues as next chain if one is live
+//     OWNER-only; keeper never sends it (prepares + exposes commitment)
 //   Reveal      op 0x5249530A { nonce: uint64, reveal: uint256 }
 //     keeper-only; nonce = headNonce (oldest pending entry, any kind);
 //     attach >= 0.02 TON (poker showdowns need ~0.013 TON of gas)
@@ -22,7 +22,7 @@ import { MIN_MSG_VALUE_TON } from './config.mjs';
 import { log } from './log.mjs';
 
 export const OP = {
-  CommitChain: 0x52495309, // owner-or-keeper; queues as next chain if one is live
+  CommitChain: 0x52495309, // OWNER-only; keeper never sends it (prepares + exposes commitment)
   Reveal: 0x5249530a, // keeper-only; settles oldest pending (headNonce)
   TimeoutSettle: 0x5249530b, // anyone, after 600s; link NOT consumed
   SetKeeper: 0x5249530c, // owner-only; keeper initially = owner at deploy
@@ -142,10 +142,18 @@ function makeThrottledAdapter(minIntervalMs) {
   };
 }
 
-export function createClient(config) {
+export function createClient(config, endpointOverride) {
+  const endpoint = endpointOverride || config.rpcEndpoint;
+  // Never send the toncenter API key to a non-toncenter endpoint (e.g. the
+  // independent verify RPC): it would hand the key to that provider.
+  let host = '';
+  try { host = new URL(endpoint).hostname; } catch { /* no key */ }
+  const apiKey = /(^|\.)toncenter\.com$/.test(host)
+    ? (config.toncenterApiKey ?? undefined)
+    : undefined;
   return new TonClient({
-    endpoint: config.rpcEndpoint,
-    apiKey: config.toncenterApiKey ?? undefined,
+    endpoint,
+    apiKey,
     httpAdapter: makeThrottledAdapter(config.rpcMinIntervalMs ?? 1200),
   });
 }
@@ -240,6 +248,8 @@ export async function getChainData(client, house) {
   const nextReveals = Number(stack.readBigNumber());
   const pendingCount = Number(stack.readBigNumber());
   const headNonce = stack.readBigNumber();
+  // Appended after headNonce in newer houses; absent on older ones.
+  const paused = stack.remaining > 0 ? stack.readBoolean() : false;
   return {
     active,
     commitment,
@@ -250,6 +260,7 @@ export async function getChainData(client, house) {
     nextReveals,
     pendingCount,
     headNonce,
+    paused,
   };
 }
 
@@ -345,6 +356,14 @@ export async function getPendingInfo(client, house, queryId) {
 export async function getPending(client, house, queryId) {
   const info = await getPendingInfo(client, house, queryId);
   return info === null ? null : info.found;
+}
+
+/** TimeoutSettle body: op(32) || queryId(uint64). Anyone, after deadline. */
+export function buildTimeoutBody(queryId) {
+  return beginCell()
+    .storeUint(OP.TimeoutSettle, 32)
+    .storeUint(BigInt(queryId), 64)
+    .endCell();
 }
 
 // --- sending ---------------------------------------------------------------

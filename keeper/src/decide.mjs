@@ -3,6 +3,9 @@
 //
 // Contract interface (CovenantHouse.tolk v4):
 //   CommitChain op 0x52495309 { commitment: uint256, reveals: uint32 }
+//               OWNER-only: the keeper prepares chains and exposes the
+//               prepared commitment; the owner commits it. A hot keeper
+//               key that could commit could author a known chain.
 //   Reveal      op 0x5249530A { nonce: uint64, reveal: uint256 }  keeper-only,
 //               settles the oldest pending entry FIFO; contract checks
 //               H(reveal) == currentCommitment (see chain.mjs for H).
@@ -20,7 +23,7 @@
 // and what the keeper logs/reports in health — never whether to reveal.
 //
 // CONTRACT RULES (verified against CovenantHouse.tolk v4, 2026-12-18):
-//  A1. CommitChain (owner-or-keeper): if no active chain with links left
+//  A1. CommitChain (owner-only): if no active chain with links left
 //      AND no round pending, the new chain becomes ACTIVE immediately;
 //      otherwise it is stored as the NEXT chain (rejected with
 //      E_NEXT_CHAIN_SET if a next chain is already stored — no silent
@@ -48,7 +51,10 @@
 //      whatever its kind.
 
 /**
- * Decide what to do about chain supply this cycle.
+ * Decide what to do about chain supply this cycle. The keeper NEVER sends
+ * CommitChain (owner-only on-chain): it generates+persist the next chain
+ * and flags `ownerCommit` so health/logs tell the owner exactly which
+ * commitment to commit from their wallet.
  *
  * @param {object} s
  * @param {boolean} s.hasActiveChain   on-chain commitment matches a stored chain
@@ -56,10 +62,10 @@
  * @param {number|null} s.revealsLeft  reveals left on active chain (null if unknown)
  * @param {number} s.pendingCount      known pending entries (all kinds)
  * @param {boolean} s.hasPreparedChain a generated+persisted next chain exists
- * @param {boolean} s.preparedCommitSent commit already sent/confirmed queued
+ * @param {boolean} s.preparedQueued   prepared chain already queued/active on-chain
  * @param {boolean} [s.unknownNextChain] a next chain we don't own is queued
  * @param {number} s.rotateBelow       rotation threshold
- * @returns {{generate: boolean, commit: boolean, reason: string}}
+ * @returns {{generate: boolean, ownerCommit: boolean, reason: string}}
  */
 export function decideChainSupply(s) {
   const exhausted = s.hasActiveChain && s.revealsLeft !== null && s.revealsLeft <= 0;
@@ -70,19 +76,17 @@ export function decideChainSupply(s) {
   // Unknown on-chain chain with reveals left: someone else's chain (or a
   // lost chain file). Never overwrite it — we cannot reveal for it, and
   // replacing it mid-flight would break pending entries. Alert + wait.
-  // If it is exhausted (revealsLeft == 0) we may commit ours.
+  // If it is exhausted (revealsLeft == 0) the owner may commit ours.
   if (s.unknownChain && !(s.revealsLeft !== null && s.revealsLeft <= 0)) {
-    return { generate: false, commit: false, reason: 'unknown-onchain-chain' };
+    return { generate: false, ownerCommit: false, reason: 'unknown-onchain-chain' };
   }
 
   const needNow = noChain || exhausted || (s.unknownChain && s.revealsLeft <= 0);
 
   if (needNow) {
-    // No usable chain: generate if needed, commit immediately (even with
-    // pending entries — settling them is impossible otherwise).
     return {
       generate: !s.hasPreparedChain,
-      commit: true,
+      ownerCommit: !s.preparedQueued,
       reason: noChain ? 'no-active-chain' : 'chain-exhausted',
     };
   }
@@ -90,24 +94,20 @@ export function decideChainSupply(s) {
   if (low) {
     if (s.unknownNextChain) {
       // A next chain we don't own is already queued; committing ours would
-      // bounce with E_NEXT_CHAIN_SET. Wait for it to activate (then it
-      // becomes the unknown active chain) or for owner intervention.
-      return { generate: false, commit: false, reason: 'unknown-next-chain-queued' };
+      // bounce with E_NEXT_CHAIN_SET. Owner must force-rotate (which now
+      // also drops the queued next chain) once nothing is pending.
+      return { generate: false, ownerCommit: false, reason: 'unknown-next-chain-queued' };
     }
     if (!s.hasPreparedChain) {
-      // Generate + persist, then commit: queue semantics make early commit
-      // safe even with rounds pending (A1).
-      return { generate: true, commit: true, reason: 'low-reveals-commit' };
+      return { generate: true, ownerCommit: true, reason: 'low-reveals-owner-commit' };
     }
-    if (s.preparedCommitSent) {
-      // Next chain already committed/queued — nothing to do until it
-      // activates (sync promotes it when the commitment switches).
-      return { generate: false, commit: false, reason: 'next-already-committed' };
+    if (s.preparedQueued) {
+      return { generate: false, ownerCommit: false, reason: 'next-already-committed' };
     }
-    return { generate: false, commit: true, reason: 'low-reveals-commit' };
+    return { generate: false, ownerCommit: true, reason: 'low-reveals-owner-commit' };
   }
 
-  return { generate: false, commit: false, reason: 'healthy' };
+  return { generate: false, ownerCommit: false, reason: 'healthy' };
 }
 
 /**

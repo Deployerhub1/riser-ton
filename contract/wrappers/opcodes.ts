@@ -13,7 +13,7 @@ export const OP = {
   Reclaim: 0x52495306, //             DEPRECATED alias of TimeoutSettle {queryId:uint64} — use TimeoutSettle
   OwnerWithdrawBank: 0x52495307, //   {amount:coins}    owner, amount <= bank - reserved
   OwnerWithdrawTon: 0x52495308, //    {amount:coins}    owner, keeps >= 0.1 TON in house
-  CommitChain: 0x52495309, //         {commitment:uint256, reveals:uint32, force?:bool} owner-or-keeper
+  CommitChain: 0x52495309, //         {commitment:uint256, reveals:uint32, force?:bool} OWNER only (keeper prepares; force drops queued next)
   Reveal: 0x5249530a, //              {queryId:uint64, reveal:uint256} keeper only, oldest pending (FIFO)
   TimeoutSettle: 0x5249530b, //       {queryId:uint64}  anyone, after deadline; pays max payout
   SetKeeper: 0x5249530c, //           {keeper:address}  owner only
@@ -31,7 +31,11 @@ export const OP = {
   // v4 Chapel
   Tithe: 0x52495316, //               {paidScrolls:uint64} from vault, >= 5, 0.01 RISER/scroll
   LotteryEnter: 0x52495317, //        {scrolls:uint64, mode:uint8} 0 pay,1 burn,2 faith,3 tithe scrolls
-  CloseLottery: 0x52495318, //        {}                owner-or-keeper; queues draw reveal
+  CloseLottery: 0x52495318, // owner only
+  SetPaused: 0x52495319, // {paused:bool} owner only; blocks new entries
+  OwnerWithdrawBuyback: 0x5249531a, // {amount:coins} owner; buyback pot -> owner (attach >= 0.02)
+  CleanupLottery: 0x5249531b, // {fromId:uint64, count:uint16<=128} anyone; delete old-round entries
+  JettonExcesses: 0xd53276db, // houseJettonWallet -> house; accepted silently
 
   // TEP-74 jetton
   JettonTransfer: 0x0f8a7ea5, //          house -> houseJettonWallet
@@ -111,7 +115,7 @@ export const SESSION_PHASE = { AwaitingReveal: 0, AwaitingPlayer: 1 } as const;
 // Hash-chain randomness (see wrappers/chain.mjs for reference code):
 //   H(x) = hash(cell(x:uint256))            (TON cell representation hash)
 //   Chain links link1..linkN satisfy H(link(i+1)) == link(i); the keeper
-//   commits commitment = H(link1) with reveals = N, then reveals link1,
+//   prepares the chain; the OWNER commits commitment = H(link1) with reveals = N; keeper reveals link1,
 //   link2, ... strictly in order, one per round, oldest pending first.
 //   Play requires revealsLeft > pendingCount (each pending round owns a
 //   reserved link) and a fresh random playerSeed:uint256 from the player.
@@ -154,7 +158,7 @@ export const SESSION_PHASE = { AwaitingReveal: 0, AwaitingPlayer: 1 } as const;
 //   (multX100 is uint64: session timeouts reach 100,000 = 1,000x mines cap)
 // chainData() -> (active:bool, commitment:uint256, revealsLeft:uint32,
 //   totalReveals:uint32, nextSet:bool, nextCommitment:uint256,
-//   nextReveals:uint32, pendingCount:uint32, headNonce:uint64)
+//   nextReveals:uint32, pendingCount:uint32, headNonce:uint64, paused:bool)
 
 // Raw jetton units, 9 decimals assumed.
 export const TOKEN_DECIMALS = 9;
@@ -308,7 +312,7 @@ export const PENDING_TTL_SECONDS = 600; // Play -> TimeoutSettle opens
 // ratio capped 2.2x). LotteryEnter modes: 0 pay vault->pot, 1 burn
 // vault->deadPending, 2 spend faith (1 faith = 1 scroll, pot unchanged),
 // 3 spend tithe scroll balance. Entries merge per player per round.
-// CloseLottery (owner/keeper, attach >= 0.005) queues a draw reveal;
+// CloseLottery (owner only, attach >= 0.005) queues a draw reveal;
 // draw beta = hash(cell(reveal, round:uint64, totalScrolls:uint64)),
 // winning scroll = rand(beta,0,totalScrolls) walked over entries in
 // entry order; prize = 90% of pot to winner vault, 10% carries.

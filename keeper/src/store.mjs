@@ -100,7 +100,7 @@ export function loadState(path, key) {
 
 /** Atomically persist state (tmp + fsync + rename, mode 0600). */
 export function saveState(path, state, key) {
-  mkdirSync(dirname(path), { recursive: true });
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const fileObj = encryptState(state, key);
   const tmp = `${path}.tmp-${process.pid}`;
   // 'wx': never write through a pre-existing tmp file/symlink, and

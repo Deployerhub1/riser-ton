@@ -9,7 +9,7 @@ import { Address, beginCell } from "@ton/core";
  *                    player:address, nonce:uint64,
  *                    game:uint8, choice:uint16))
  *
- * The keeper commits H(first link) up front and reveals links in
+ * The owner commits H(first link) up front (keeper prepares it) and the keeper reveals links in
  * order; the contract only settles a round when H(reveal) equals the
  * commitment on-chain, then the commitment becomes that reveal. The
  * player's seed, made fresh in this browser for every round, mixes

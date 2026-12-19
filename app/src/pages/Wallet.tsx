@@ -42,6 +42,7 @@ export function WalletPage() {
   const houseRead = useFloor((s) => s.houseRead);
   const locks = useFloor((s) => s.locks);
   const faith = useFloor((s) => s.faith);
+  const scrolls = useFloor((s) => s.scrolls);
   const claimable = useFloor((s) => s.claimable);
   const weighted = useFloor((s) => s.weighted);
   const stakerUndistributed = useFloor((s) => s.stakerUndistributed);
@@ -117,6 +118,7 @@ export function WalletPage() {
             ◆ Vault {account ? `${vault ?? "reading"} RISER` : "connect to read"}
           </span>
           <span className="status-chip">✦ Faith {account ? (faith ?? "reading") : "connect to read"}</span>
+          <span className="status-chip">Tithe scrolls {account ? (scrolls ?? "reading") : "connect to read"}</span>
           <span className="status-chip">Locks weigh amount × 1.0 · 1.5 · 2.0</span>
           <span className="status-chip gold">No APY — weight only</span>
         </div>
@@ -142,11 +144,12 @@ export function WalletPage() {
         </Panel>
       ) : (
         <Panel>
-          <div className="grid grid-cols-2 gap-5 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-5">
             <Figure label="Vault" value={vault ?? "Reading"} hint="RISER" />
             <Figure label="Wallet" value={tokenSet ? (walletRiser ?? "Reading") : "Not set"} hint={tokenSet ? "RISER" : "Jetton token not written"} />
             <Figure label="Gas" value={ton ?? "Reading"} hint="TON, not a wager" />
-            <Figure label="Faith" value={faith ?? "Reading"} hint="Scrolls from pilgrimage, on TON" />
+            <Figure label="Faith" value={faith ?? "Reading"} hint="From pilgrimage; spends in the Chapel" />
+            <Figure label="Tithe scrolls" value={scrolls ?? "Reading"} hint="Bonus scrolls held at the house; enter them in the Chapel" />
           </div>
           <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end">
             <label className="grid flex-1 gap-1">

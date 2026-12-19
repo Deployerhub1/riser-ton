@@ -196,6 +196,51 @@ export async function runGetter(
   }
 }
 
+function stackFingerprint(stack: StackValue[]): string {
+  return stack
+    .map((v) =>
+      v.kind === "int"
+        ? `i:${v.value.toString()}`
+        : v.kind === "address"
+          ? `a:${v.value ? v.value.toRawString().toLowerCase() : "unreadable"}`
+          : "null",
+    )
+    .join("|");
+}
+
+/**
+ * One getter call that BOTH independent readers must answer identically.
+ * For reads that decide where money or a one-time config value goes
+ * (the RISER token, a jetton wallet, the house owner): a single
+ * compromised or lying reader could otherwise substitute an address
+ * and the wallet prompt would carry the substitution. Fail-closed —
+ * if either reader is down or they disagree, nothing is signed.
+ * Note the fingerprint covers integers and addresses; opaque cells
+ * (jetton metadata/content) are compared only as present-but-unparsed,
+ * so callers must not treat metadata as verified by this alone.
+ */
+export async function runGetterVerified(
+  address: Address,
+  method: string,
+  args: (Address | bigint)[] = [],
+): Promise<StackValue[]> {
+  const [primary, secondary] = await Promise.allSettled([
+    withRetry(() => getterToncenter(address, method, args), 2),
+    withRetry(() => getterTonapi(address, method, args), 2),
+  ]);
+  if (primary.status !== "fulfilled" || secondary.status !== "fulfilled") {
+    throw new Error(
+      "Two independent network readers could not both confirm this, so nothing was sent. Try again in a few seconds.",
+    );
+  }
+  if (stackFingerprint(primary.value) !== stackFingerprint(secondary.value)) {
+    throw new Error(
+      "Two independent network readers disagree about this address, so nothing was sent. Do not sign anything until they agree.",
+    );
+  }
+  return primary.value;
+}
+
 export function stackInts(stack: StackValue[]): bigint[] {
   return stack.flatMap((v) => (v.kind === "int" ? [v.value] : []));
 }

@@ -273,3 +273,19 @@ test('config: chain length capped at 100000 (contract cap)', () => {
   assert.throws(() => loadConfig({ ...goodEnv, KEEPER_CHAIN_LENGTH: '100001' }), /KEEPER_CHAIN_LENGTH/);
   assert.equal(loadConfig({ ...goodEnv, KEEPER_CHAIN_LENGTH: '1000', KEEPER_ROTATE_BELOW: '100' }).chainLength, 1000);
 });
+
+test('config: plaintext RPC endpoints rejected (fake-head reveal leak), localhost allowed', () => {
+  assert.throws(
+    () => loadConfig({ ...goodEnv, TON_RPC_ENDPOINT: 'http://evil.example/rpc' }),
+    /must be https/,
+  );
+  assert.throws(
+    () => loadConfig({ ...goodEnv, KEEPER_VERIFY_RPC_ENDPOINT: 'http://evil.example/rpc' }),
+    /must be https/,
+  );
+  const local = loadConfig({ ...goodEnv, TON_RPC_ENDPOINT: 'http://127.0.0.1:8081/jsonRPC' });
+  assert.equal(local.rpcEndpoint, 'http://127.0.0.1:8081/jsonRPC');
+  const verify = loadConfig({ ...goodEnv, KEEPER_VERIFY_RPC_ENDPOINT: 'https://example.invalid/rpc' });
+  assert.equal(verify.verifyRpcEndpoint, 'https://example.invalid/rpc');
+  assert.equal(verify.revealDeadlineMarginSec, 15);
+});

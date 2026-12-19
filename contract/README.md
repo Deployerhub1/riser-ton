@@ -66,7 +66,7 @@ commitment has already advanced past them.
 
 ### Chain rules (exact)
 
-- `CommitChain` is owner-or-keeper; `commitment != 0` and `reveals > 0`
+- `CommitChain` is **owner-only** (the keeper prepares chains and exposes the prepared commitment; a stolen hot keeper key must not be able to author a chain it knows); `commitment != 0` and `reveals > 0`
   required (error 122 otherwise).
 - If there is **no active chain with links left** (never committed, or
   exhausted) **and no round is pending**, the new chain becomes **active
@@ -79,7 +79,7 @@ commitment has already advanced past them.
   exhausts the current chain with no rounds left pending.
 - Optional trailing `force:bool` bit on `CommitChain`: **owner-only, only
   when no round is pending**; replaces the active chain immediately
-  (lost-secret recovery; a stored next chain is kept). Without it, an
+  (lost-secret recovery; a stored next chain is **dropped**, so a leaked/garbage next chain can never activate later). Without it, an
   active chain can never be swapped under pending rounds.
 - `Play`, session starts/actions that need randomness, and
   `CloseLottery` require an active chain with
@@ -118,8 +118,19 @@ never blocks or reverts settlement. The keeper should attach ≥0.02 TON to
 `Reveal` (poker showdowns need ~0.013 TON of gas; whoever calls
 `TimeoutSettle` likewise ~0.01) to cover gas; any
 excess stays in the house float. Outbound jetton messages attach 0.02 TON
-(withdraw / owner bank) or 0.01 TON (dead burn). `OwnerWithdrawTon` still
-keeps ≥ 0.1 TON in the house.
+(withdraw / owner bank / buyback) or 0.01 TON (dead burn), funded by the
+caller's attach (Withdraw/OwnerWithdrawBank/OwnerWithdrawBuyback require
+≥0.02 attached, FlushDead ≥0.01). State ops that create dict entries
+(Lock/Pilgrimage/Unlock/Claim/Distribute/Tithe/LotteryEnter/
+CloseAbandoned/TimeoutSettle/CleanupLottery) require ≥0.01 TON attached
+(error 110) as a storage-rent buffer; compute gas is attach-funded either
+way (too little attach out-of-gases before any state change).
+`OwnerWithdrawTon` keeps ≥ 0.1 TON **plus `refundOwed()`** (attach
+refunds owed to pending players) in the house. Outbound jetton transfers
+use **rich bounce**: if the house jetton wallet rejects one, the bounce
+carries the original amount/destination/kind and `onBouncedMessage`
+recredits vault/bank/deadPending/buyback exactly. Jetton excesses
+(0xd53276db) are accepted silently.
 
 ## Messages
 
@@ -127,29 +138,33 @@ keeps ≥ 0.1 TON in the house.
 |---|---|---|---|
 | `0x52495301` | SetToken | owner; correctable until wallet set | `{token:address}` jetton master — rejects owner/keeper/house (118); correctable while `houseJettonWallet` unset and bank/nonce/reserved are 0; locked forever once the wallet is set |
 | `0x52495302` | SetHouseJettonWallet | owner, once, after SetToken | `{wallet:address}` house's jetton wallet (read `get_wallet_address(house)` from the master off-chain first) — rejects owner/keeper/house/token (118); setting it locks the token |
-| `0x52495303` | SetDeadWallet | owner | `{dead:address}` burn destination for the 15% loss cut (rejects the house itself) |
+| `0x52495303` | SetDeadWallet | owner | `{dead:address}` burn destination; rejects owner/keeper/house/token/house jetton wallet (118); destination locks once dead amount accrues/burns (first set always allowed) |
 | `0x7362d09c` | JettonTransferNotification | house jetton wallet only | TEP-74 `{queryId, amount, sender, forwardPayload}` — see tags below |
-| `0x52495304` | Withdraw | player | `{amount:coins}` vault → jettons to sender (0.02 TON jetton msg) |
+| `0x52495304` | Withdraw | player, ≥0.02 TON | `{amount:coins}` vault → jettons to sender; bounce recredits vault |
 | `0x52495305` | Play | player, ≥0.005 TON attached | `{game:uint8, choice:uint16, stake:coins, picks:uint64, playerSeed:uint256}` |
 | `0x52495306` | Reclaim | anyone, after deadline | **deprecated alias of TimeoutSettle** `{queryId:uint64}` |
-| `0x52495307` | OwnerWithdrawBank | owner | `{amount:coins}` bank jettons → owner; amount ≤ bank − reserved |
-| `0x52495308` | OwnerWithdrawTon | owner | `{amount:coins}` house TON → owner; ≥0.1 TON stays |
-| `0x52495309` | CommitChain | owner or keeper | `{commitment:uint256, reveals:uint32, force?:bool}` — see chain rules |
+| `0x52495307` | OwnerWithdrawBank | owner, ≥0.02 TON | `{amount:coins}` bank jettons → owner; amount ≤ bank − reserved; bounce recredits bank |
+| `0x52495308` | OwnerWithdrawTon | owner | `{amount:coins}` house TON → owner; ≥0.1 TON + refundOwed stays |
+| `0x52495309` | CommitChain | owner only | `{commitment:uint256, reveals:uint32, force?:bool}` — see chain rules |
 | `0x5249530A` | Reveal | keeper only | `{queryId:uint64, reveal:uint256}` oldest pending only (FIFO) |
-| `0x5249530B` | TimeoutSettle | anyone, after deadline | `{queryId:uint64}` pays max payout, link not consumed |
+| `0x5249530B` | TimeoutSettle | anyone, after deadline, ≥0.01 TON | `{queryId:uint64}` pays max payout, link not consumed |
 | `0x5249530C` | SetKeeper | owner | `{keeper:address}` rejects house/token/house jetton wallet |
-| `0x5249530D` | FlushDead | owner | `{}` send accrued `deadPending` to the dead wallet now |
-| `0x5249530E` | StartSession | player, ≥0.005 TON | `{game:uint8, stake:coins, playerSeed:uint256, arg?:uint16}` games 6 (hi-lo streak), 7..11; `arg` = mines mine count 3/5/10/15/20/24 (absent/0 = 3), must be 0/absent otherwise; one active session per player |
-| `0x5249530F` | SessionAction | player, ≥0.005 TON | `{action:uint8, arg:uint16, playerSeed:uint256}` fresh seed every action |
-| `0x52495310` | CloseAbandoned | anyone, after 3600s player deadline | `{player:address}` mines / hi-lo streak (≥1 hit) pay accrued cash-out, others forfeit |
-| `0x52495311` | Lock | player | `{amount:coins, days:uint16}` from vault, days 7/30/90 |
-| `0x52495312` | Pilgrimage | player | `{amount:coins, days:uint16}` from vault, ≥1,000,000 RISER |
-| `0x52495313` | Unlock | lock owner, after maturity | `{lockId:uint64}` principal → vault; early unlock always reverts |
-| `0x52495314` | ClaimStakerRewards | staker | `{}` claimable → vault |
-| `0x52495315` | DistributeStakerPot | anyone | `{}` fold undistributed staker share into the accumulator |
-| `0x52495316` | Tithe | player | `{paidScrolls:uint64}` ≥5, from vault at 0.01 RISER/scroll |
-| `0x52495317` | LotteryEnter | player | `{scrolls:uint64, mode:uint8}` 0 pay, 1 burn, 2 faith, 3 tithe scrolls |
+| `0x5249530D` | FlushDead | owner, ≥0.01 TON | `{}` send accrued `deadPending` to the dead wallet now; bounce restores deadPending |
+| `0x5249530E` | StartSession | player, ≥0.005 TON | `{game:uint8, stake:coins, playerSeed:uint256, arg?:uint16}` games 6 (hi-lo streak), 7..11; `arg` = mines mine count 3/5/10/15/20/24 (absent/0 = 3), must be 0/absent otherwise; one active session per player, 512 active sessions max (145) |
+| `0x5249530F` | SessionAction | player, ≥0.005 TON | `{action:uint8, arg:uint16, playerSeed:uint256}` fresh seed every action; reveal-needing actions respect the 512 queue cap (142) |
+| `0x52495310` | CloseAbandoned | anyone, after 3600s player deadline, ≥0.01 TON | `{player:address}` mines / hi-lo streak (≥1 hit) pay accrued cash-out, others forfeit — zero-payout forfeit refused while paused/chainless/link-starved |
+| `0x52495311` | Lock | player, ≥0.01 TON | `{amount:coins, days:uint16}` from vault, ≥1 RISER, days 7/30/90, ≤64 locks/owner (146) |
+| `0x52495312` | Pilgrimage | player, ≥0.01 TON | `{amount:coins, days:uint16}` from vault, ≥1,000,000 RISER |
+| `0x52495313` | Unlock | lock owner, after maturity, ≥0.01 TON | `{lockId:uint64}` principal → vault; early unlock always reverts |
+| `0x52495314` | ClaimStakerRewards | staker, ≥0.01 TON | `{}` claimable → vault |
+| `0x52495315` | DistributeStakerPot | anyone, ≥0.01 TON | `{}` fold undistributed staker share into the accumulator |
+| `0x52495316` | Tithe | player, ≥0.01 TON | `{paidScrolls:uint64}` ≥5, from vault at 0.01 RISER/scroll |
+| `0x52495317` | LotteryEnter | player, ≥0.01 TON | `{scrolls:uint64, mode:uint8}` 0 pay, 1 burn, 2 faith, 3 tithe scrolls; each enter is its own entry (cap 1000 entries/round) |
 | `0x52495318` | CloseLottery | owner only, ≥0.005 TON | `{}` queues the draw reveal (keeper knows the draw link, so it must not choose the close moment) |
+| `0x52495319` | SetPaused | owner | `{paused:bool}` blocks new entries; reveals/timeouts drain |
+| `0x5249531A` | OwnerWithdrawBuyback | owner, ≥0.02 TON | `{amount:coins}` buyback pot → owner jettons, amount ≤ buybackBalance; bounce recredits pot |
+| `0x5249531B` | CleanupLottery | anyone, ≥0.01 TON | `{fromId:uint64, count:uint16≤128}` delete old-round lottery entries (storage rent) |
+| `0xd53276db` | JettonExcesses | house jetton wallet | leftover TON return; accepted silently |
 | `0x0f8a7ea5` | JettonTransfer (outbound) | house → house jetton wallet | withdraw payout / dead-wallet burn |
 
 Deposit / fund-bank is a normal jetton transfer to the house address whose
@@ -356,14 +371,17 @@ A jetton transfer with the **"RIST"** tag tithes directly from wallet.
 
 `LotteryEnter {scrolls, mode}`: mode 0 pay vault → pot, 1 burn
 vault → `deadPending` (destroyed on flush, still counts), 2 spend
-faith, 3 spend tithe scrolls. Entries merge per player per round
-(cap 1000 distinct entrants). `CloseLottery` (owner only, attach
+faith, 3 spend tithe scrolls. Each enter is its own entry carrying a
+prefix total (`cumScrolls`); entries do **not** merge (cap 1000 entries
+per round; `lotteryEntryOf` still reports the player's round total).
+`CloseLottery` (owner only, attach
 ≥0.005) queues a draw reveal in the FIFO queue; entries then revert
 (error 137). Draw:
 
 ```
 beta = hash(cell(reveal:uint256, round:uint64, totalScrolls:uint64))
-winning scroll = rand(beta, 0, totalScrolls), walked over entries in order
+winning scroll = rand(beta, 0, totalScrolls), binary-searched over
+entry prefix totals (linear scan measured 711k gas at 1000 entries)
 prize = 90% of pot → winner vault; 10% carries into the next round
 ```
 
@@ -460,21 +478,19 @@ OWNER_ADDRESS=UQ... NETWORK=testnet node scripts/deploy.mjs   # prints address +
    with it (once).
 5. `SetDeadWallet`, fund the bank (jetton transfer with "RISF" tag), keep a
    TON float in the house for outbound messages and refunds.
-6. Keeper commits the first chain (`CommitChain`, see
+6. Keeper prepares the first chain; owner commits it (`CommitChain`, see
    `wrappers/chain.mjs`); play stays rejected (error 120) until a chain is
    active. Pre-commit the next chain before the active one runs low, and
    reveal every entry promptly (attach ≥0.02 TON) — a missed deadline
    pays max payout (sessions included).
 
 current code hash (v5 RTP retune + Dec 19, 2026 randomness-security
-patch: queue-grace deadlines, queue cap, keeper cannot play/enter,
-owner-only lottery close, chain-length cap; init data unchanged — owner =
-keeper initially)
-`D9E2DD327B9D053726D2CF26F59E0F10F52B4DD330B066CC7225D4E6FE33482B`;
-predicted testnet house for owner = keeper
-`0QCV3K0pACeXF2KtrPRxVJ21ZHG2-zrCHWr51WpFdOZI7jK3` is
-`0QCtkw4VVFeXe6FaxgW1sCpIKrrzvz_x9CtKK0VJHSngvWM8` (current code, not yet deployed; live previous-code house `0QAQJAMFGdyNHjrHrvwrw5uRae9IrOR3gdnYn8duTeHFiKhQ`
-(bounceable `kQCtkw4VVFeXe6FaxgW1sCpIKrrzvz_x9CtKK0VJHSngvT75`).
+patches: queue-grace deadlines, queue cap, keeper cannot play/enter,
+owner-only lottery close + chain commit, chain-length cap, owner pause,
+force-rotate drops queued next; init data gained a `paused` bit in the
+Chain cell — owner = keeper initially)
+`000DCC0D8252F4B10C65BB5F40066342AB0F1C150F768FF845C101FB53A3331A`;
+predicted house address changes with this code/init — recompute with `scripts/deploy.mjs` / the site deploy desk before deploying (live previous-code testnet house `0QAQJAMFGdyNHjrHrvwrw5uRae9IrOR3gdnYn8duTeHFiKhQ`).
 Superseded builds — do not deploy: v4 hash
 `C5A3A944FE786B06A6CD22ECA51115168DA12EE469DE7B6A8DA50AFD19324D08`,
 predicted house `0QCWoF5pHxSAxqIK0ciqD7IK1YJU1ZFicMq853RIJt_OgbIc`
@@ -510,15 +526,19 @@ paytables/reserves) — the v4 frontend copy/math does not match v5.
   is down; each times out at max payout, and because timeouts do **not**
   consume links, the freed slot lets the next play in against the same
   link — a dead keeper with a live chain means repeated max payouts
-  until the bank can no longer cover `reserved`. There is no play pause.
-  Monitor the keeper, rotate chains early (pre-commit), and if secrets
-  are lost: settle/time out every pending round, then owner
-  `CommitChain` with `force` in the gap before new plays land (or
-  `SetKeeper` to a keeper holding a fresh chain and force-commit it).
-- **Jetton-transfer bounces are not auto-recredited.** If a withdraw/burn
-  transfer bounces (e.g. house TON float too low), the vault/burned
-  accounting has already moved; keep a healthy TON float and reconcile
-  manually if a bounce ever occurs.
+  until the bank can no longer cover `reserved`. Owner `SetPaused`
+  (0x52495319) stops new entries immediately (pending still drains) —
+  use it first on any leak/keeper-death suspicion. Monitor the keeper,
+  owner-commit the next chain early (keeper flags it under 500 reveals),
+  and if secrets are lost/leaked: pause, settle/time out every pending
+  round, then owner `CommitChain` with `force` (drops any queued next),
+  unpause.
+- **Jetton-transfer bounces auto-recredit** (rich bounce carries amount/
+  destination/kind; only bounces from the house jetton wallet honoured).
+  Keep a healthy TON float anyway: a bounce still costs fees and delays
+  the payout. Old-round lottery entries rent against house TON until
+  someone runs `CleanupLottery`; per-player records (vault/last/faith/
+  scrolls/stake/lock-head) persist by design, bounded by min attaches.
 - **Competition and pay desk are NOT on-chain.** Pay desk needs a written
   brief, work submission and a poster decision (off-chain content and
   adjudication); competition needs an all-player P&L leaderboard, and
@@ -535,7 +555,7 @@ paytables/reserves) — the v4 frontend copy/math does not match v5.
   predicted house `0QDEPXQOWVXQcpMKCN8IDArpMDYoCkpTpWsXXRgiT6n2yUVk` for the
   same owner) is superseded by hash-chain randomness (v3/v4 never deployed; v5 is the deploy candidate). The old house
   holds ~0.6 testnet TON; recovering it is likely not worth it.
-- `buybackBalance` is an accounting pot only — buyback execution is a
-  separate, owner-run process. `stakerPot` is distributed on-chain (see
+- `buybackBalance` exits via `OwnerWithdrawBuyback` (owner-run buy/burn
+  off-contract; previously the pot had no exit and locked forever). `stakerPot` is distributed on-chain (see
   Locks/staking below); accumulator rounding can leave a few raw units
   of dust in `stakerPot` permanently.

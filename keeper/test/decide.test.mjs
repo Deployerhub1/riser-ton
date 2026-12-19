@@ -8,49 +8,49 @@ const base = {
   revealsLeft: 5000,
   pendingCount: 0,
   hasPreparedChain: false,
-  preparedCommitSent: false,
+  preparedQueued: false,
   rotateBelow: 100,
 };
 
 test('healthy chain: nothing to do', () => {
   assert.deepEqual(decideChainSupply(base), {
     generate: false,
-    commit: false,
+    ownerCommit: false,
     reason: 'healthy',
   });
 });
 
-test('no active chain: generate + commit immediately, even with pending', () => {
+test('no active chain: generate + owner-commit immediately, even with pending', () => {
   const s = { ...base, hasActiveChain: false, revealsLeft: 0, pendingCount: 3 };
   const d = decideChainSupply(s);
   assert.equal(d.generate, true);
-  assert.equal(d.commit, true);
+  assert.equal(d.ownerCommit, true);
 });
 
-test('no active chain but prepared exists: commit it, do not regenerate', () => {
+test('no active chain but prepared exists: owner-commit it, do not regenerate', () => {
   const s = { ...base, hasActiveChain: false, revealsLeft: 0, hasPreparedChain: true };
   const d = decideChainSupply(s);
   assert.equal(d.generate, false);
-  assert.equal(d.commit, true);
+  assert.equal(d.ownerCommit, true);
 });
 
-test('exhausted chain: commit next even with pending games', () => {
-  const s = { ...base, revealsLeft: 0, pendingCount: 2, hasPreparedChain: true, preparedCommitSent: true };
+test('exhausted chain: owner-commit next even with pending games', () => {
+  const s = { ...base, revealsLeft: 0, pendingCount: 2, hasPreparedChain: true, preparedQueued: false };
   const d = decideChainSupply(s);
-  assert.equal(d.commit, true);
+  assert.equal(d.ownerCommit, true);
   assert.equal(d.reason, 'chain-exhausted');
 });
 
-test('low reveals, nothing pending: generate + commit early', () => {
+test('low reveals, nothing pending: generate + owner-commit early', () => {
   const d = decideChainSupply({ ...base, revealsLeft: 99 });
   assert.equal(d.generate, true);
-  assert.equal(d.commit, true);
+  assert.equal(d.ownerCommit, true);
 });
 
-test('low reveals with pending games: generate + commit (queues as next)', () => {
+test('low reveals with pending games: generate + owner-commit (queues as next)', () => {
   const d = decideChainSupply({ ...base, revealsLeft: 99, pendingCount: 1 });
   assert.equal(d.generate, true);
-  assert.equal(d.commit, true);
+  assert.equal(d.ownerCommit, true);
 });
 
 test('low reveals, unknown next chain queued: do not commit over it', () => {
@@ -58,36 +58,36 @@ test('low reveals, unknown next chain queued: do not commit over it', () => {
     ...base, revealsLeft: 50, unknownNextChain: true,
   });
   assert.equal(d.generate, false);
-  assert.equal(d.commit, false);
+  assert.equal(d.ownerCommit, false);
   assert.equal(d.reason, 'unknown-next-chain-queued');
 });
 
 test('low reveals, next already committed/queued: nothing to do', () => {
   const d = decideChainSupply({
-    ...base, revealsLeft: 50, hasPreparedChain: true, preparedCommitSent: true,
+    ...base, revealsLeft: 50, hasPreparedChain: true, preparedQueued: true,
   });
-  assert.deepEqual(d, { generate: false, commit: false, reason: 'next-already-committed' });
+  assert.deepEqual(d, { generate: false, ownerCommit: false, reason: 'next-already-committed' });
 });
 
 test('unknown on-chain chain with reveals left: never overwrite', () => {
   const d = decideChainSupply({
     ...base, hasActiveChain: false, unknownChain: true, revealsLeft: 4000,
   });
-  assert.deepEqual(d, { generate: false, commit: false, reason: 'unknown-onchain-chain' });
+  assert.deepEqual(d, { generate: false, ownerCommit: false, reason: 'unknown-onchain-chain' });
 });
 
-test('unknown on-chain chain exhausted: may commit ours', () => {
+test('unknown on-chain chain exhausted: owner may commit ours', () => {
   const d = decideChainSupply({
     ...base, hasActiveChain: false, unknownChain: true, revealsLeft: 0, hasPreparedChain: true,
   });
-  assert.equal(d.commit, true);
+  assert.equal(d.ownerCommit, true);
 });
 
 test('unknown chain, revealsLeft unknown: stay hands-off', () => {
   const d = decideChainSupply({
     ...base, hasActiveChain: false, unknownChain: true, revealsLeft: null,
   });
-  assert.equal(d.commit, false);
+  assert.equal(d.ownerCommit, false);
 });
 
 test('decideReveal gates', () => {

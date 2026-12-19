@@ -5,7 +5,7 @@
 // ============================================================================
 // ⚠️  KEEPER WALLET = BOT WALLET. LOW BALANCE ONLY. ⚠️
 // KEEPER_MNEMONIC belongs to a dedicated throwaway wallet that holds only a
-// small TON float (~1 TON) for sending CommitChain/Reveal messages. It must
+// small TON float (~1 TON) for sending Reveal/TimeoutSettle messages (CommitChain is owner-only). It must
 // NEVER be the owner wallet, never hold house funds, never hold jettons of
 // value. If this service or its env leaks, the loss is the float — the
 // house bank is unreachable from the keeper key (keeper can only reveal).
@@ -64,7 +64,7 @@ export function loadConfig(env = process.env) {
   }
 
   // Chain key: always required — even dry-run persists the generated chain
-  // (encrypted) so a later real run commits the same chain.
+  // (encrypted) so the owner can commit that same chain.
   if (!env.KEEPER_CHAIN_KEY) {
     throw new Error('KEEPER_CHAIN_KEY is required (64 hex chars; see README)');
   }
@@ -100,6 +100,29 @@ export function loadConfig(env = process.env) {
   }
 
   const rpcEndpoint = env.TON_RPC_ENDPOINT || TONCENTER[network];
+  // The keeper sends secret reveal links based on what this RPC tells it
+  // (head nonce, commitment). A plaintext-HTTP endpoint lets a network
+  // attacker fake a pending head, tricking the keeper into broadcasting
+  // the next link in a reveal that bounces — after which anyone can grind
+  // a player seed against the leaked link and win. HTTPS only (localhost
+  // excepted for a local node / tests).
+  const assertSafeEndpoint = (name, url) => {
+    let u;
+    try { u = new URL(url); } catch { throw new Error(`${name} is not a valid URL`); }
+    const local = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '::1';
+    if (u.protocol !== 'https:' && !local) {
+      throw new Error(`${name} must be https:// (a plaintext RPC can fake chain state and leak reveal links)`);
+    }
+    return url;
+  };
+  assertSafeEndpoint('TON_RPC_ENDPOINT', rpcEndpoint);
+  // Optional second, independent RPC: when set, its chainData must agree
+  // with the primary's (commitment + head + pending count) before any
+  // reveal is sent. One lying/compromised RPC then cannot trick the
+  // keeper into a bouncing reveal that leaks the next link.
+  const verifyRpcEndpoint = env.KEEPER_VERIFY_RPC_ENDPOINT
+    ? assertSafeEndpoint('KEEPER_VERIFY_RPC_ENDPOINT', env.KEEPER_VERIFY_RPC_ENDPOINT)
+    : null;
   const toncenterApiKey = env.TONCENTER_API_KEY || null;
   // Public RPC tiers (toncenter/onfinality without a key) allow roughly
   // 1 req/s per IP and Railway egress IPs are shared, so every keeper
@@ -121,6 +144,12 @@ export function loadConfig(env = process.env) {
     mnemonic,
     chainFile: env.KEEPER_CHAIN_FILE || './data/keeper-chain.enc.json',
     rpcEndpoint,
+    verifyRpcEndpoint,
+    // Never send a reveal this close to the head entry's deadline: if a
+    // TimeoutSettle lands first, the reveal bounces and the link becomes
+    // public while still assigned to the NEXT entry (grindable). Past the
+    // deadline the keeper timeout-settles the head itself instead.
+    revealDeadlineMarginSec: intEnv(env, 'KEEPER_REVEAL_DEADLINE_MARGIN_SEC', 15, { min: 0, max: 300 }),
     toncenterApiKey,
     // Idle poll period. One chainData read per cycle, so 3s idle is
     // ~20 req/min — far under the public-tier ceiling. (The live

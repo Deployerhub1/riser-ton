@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Covenant Floor (Riser) CovenantHouse v4 on TON \u2014 Tolk + keeper hash-chain randomness",
+  "description": "Covenant Floor (Riser) CovenantHouse v5 on TON (RTP retune) \u2014 Tolk + keeper hash-chain randomness",
   "scripts": {
     "compile": "node scripts/compile.mjs",
     "test": "node --test --test-concurrency=1 \"tests/*.test.mjs\"",

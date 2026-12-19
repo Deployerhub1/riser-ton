@@ -11,7 +11,6 @@
   },
   "dependencies": {
     "@ton/core": "^0.63.1",
-    "@ton/ton": "^16.3.0",
     "@tonconnect/ui-react": "^6.1.2",
     "clsx": "^2.1.1",
     "react": "^19.2.0",

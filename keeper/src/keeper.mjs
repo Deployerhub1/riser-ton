@@ -31,8 +31,8 @@ import {
 import { loadState, saveState } from './store.mjs';
 import { decideChainSupply, decideReveal, pollDelayMs } from './decide.mjs';
 import {
-  buildCommitChainBody,
   buildRevealBody,
+  buildTimeoutBody,
   getChainData,
   getChainCommitment,
   getRevealsLeft,
@@ -115,9 +115,14 @@ function pendingLogFields(info, nonce) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function freshState() {
+function freshState(config) {
   return {
     version: 1,
+    // A chain file is bound to ONE house + network. Reusing it against a
+    // second house would commit the same chain there: reveals on either
+    // house would leak the next link for the other.
+    houseAddress: config?.houseAddress ?? null,
+    network: config?.network ?? null,
     chains: [], // {id,status,createdAt,commitSentAt,nextIndex,commitmentHex,revealsHex,total}
     lastScannedNonce: '0',
     knownPending: [], // queryIds as strings
@@ -132,9 +137,10 @@ export class Keeper {
    * @param {object} config loadConfig() result
    * @param {object} deps { client, wallet|null } wallet null only in dry-run
    */
-  constructor(config, { client, wallet }) {
+  constructor(config, { client, wallet, verifyClient = null }) {
     this.config = config;
     this.client = client;
+    this.verifyClient = verifyClient;
     this.wallet = wallet;
     this.house = Address.parse(config.houseAddress);
     this.stopped = false;
@@ -156,6 +162,12 @@ export class Keeper {
       network: config.network,
       dryRun: config.dryRun,
       unknownChain: false,
+      paused: false,
+      // Prepared next chain awaiting the OWNER's CommitChain (the keeper
+      // key cannot commit). Commitment is public — safe to expose.
+      preparedCommitment: null,
+      preparedReveals: null,
+      needsOwnerCommit: false,
       updatedAt: null,
     };
     this._dryRunAnnounced = new Set();
@@ -173,9 +185,30 @@ export class Keeper {
     // at fastPollMs instead of the idle pollMs (see decide.pollDelayMs).
     this._lastActivityAt = null;
     this._lastKeeperCheckAt = 0;
+    this._lastOwnerCommitWarnAt = 0;
+    this._lastTimeoutSettle = null; // {nonce, at} — avoid duplicate sends
 
     const loaded = loadState(config.chainFile, config.chainKey);
-    this.state = loaded ?? freshState();
+    this.state = loaded ?? freshState(config);
+    if (loaded) {
+      if (loaded.houseAddress && loaded.houseAddress !== config.houseAddress) {
+        throw new Error(
+          'chain file is bound to a different HOUSE_ADDRESS — refusing to reuse its chains on another house (reveals would leak across houses). Use a fresh chain file for a new house.',
+        );
+      }
+      if (loaded.network && loaded.network !== config.network) {
+        throw new Error(
+          'chain file is bound to a different NETWORK — refusing to reuse its chains across networks. Use a fresh chain file.',
+        );
+      }
+      if (!loaded.houseAddress || !loaded.network) {
+        // Legacy file from before binding existed: adopt current env and
+        // persist the binding on the next save.
+        log.warn('chain file has no house/network binding (legacy) — binding it to current HOUSE_ADDRESS/NETWORK');
+        this.state.houseAddress = config.houseAddress;
+        this.state.network = config.network;
+      }
+    }
     if (loaded) this._validateLoadedState();
     // Parse chains into Buffers once; state.chains stays the persisted form.
     this.entries = this.state.chains.map((meta) => ({
@@ -203,7 +236,14 @@ export class Keeper {
       throw new Error('chain file state has unrecognised shape — refusing to start');
     }
     for (const meta of this.state.chains) {
-      if (meta.status !== 'spent' && meta.revealsHex?.length) {
+      if (meta.status === 'spent') {
+        meta.revealsHex = []; // spent links are public; never retain them
+        continue;
+      }
+      if (!meta.revealsHex?.length) {
+        throw new Error(`stored chain ${meta.id} (${meta.status}) has no reveals — refusing to start`);
+      }
+      if (meta.revealsHex?.length) {
         if (!verifyChain(chainFromJSON(meta))) {
           throw new Error(`stored chain ${meta.id} fails hash-chain verification — refusing to start`);
         }
@@ -658,109 +698,149 @@ export class Keeper {
     return entry;
   }
 
-  async _commitPrepared(entry, sync) {
-    const { dryRun } = this.config;
-    if (dryRun) {
-      const key = `commit:${entry.meta.id}`;
-      if (!this._dryRunAnnounced.has(key)) {
-        this._dryRunAnnounced.add(key);
-        log.info('DRY_RUN would send CommitChain', {
-          commitment: shortHex(entry.meta.commitmentHex),
-          reveals: entry.meta.total,
-        });
-      }
-      return;
-    }
-
-    // Throttle re-sends: a commit may be queued behind the active chain
-    // (commitment won't change until exhaustion) or may have bounced.
-    if (entry.meta.commitSentAt) {
-      const age = Date.now() - Date.parse(entry.meta.commitSentAt);
-      if (age < this.config.commitRetryMs) {
-        log.info('commit already sent recently; waiting before any retry', {
-          id: entry.meta.id,
-          retryInMs: this.config.commitRetryMs - age,
-        });
-        return;
-      }
-    }
-
-    entry.meta.commitSentAt = new Date().toISOString();
-    this._persist(); // persist intent before sending
-    try {
-      await sendToHouse(
-        this.client,
-        this.wallet,
-        this.config,
-        buildCommitChainBody(entry.chain.commitment, entry.chain.total),
-      );
-    } catch (err) {
-      // Send never left (e.g. toncenter 429 on getSeqno/sendBoc): clear the
-      // intent so the next cycle retries instead of waiting out the full
-      // commit cooldown for a message that was never sent.
-      entry.meta.commitSentAt = null;
-      this._persist();
-      throw err;
-    }
-    log.info('CommitChain sent', {
-      id: entry.meta.id,
-      commitment: shortHex(entry.meta.commitmentHex),
-      reveals: entry.meta.total,
-    });
-
-    // Confirm: chain becomes active, or is queued as next (queue semantics:
-    // commitment only switches at exhaustion, nextCommitment shows ours).
-    // First check ~1s after send (the RPC gate spaces the request
-    // itself), then at confirmPollMs — waiting a full confirm period
-    // before even looking was pure added latency.
-    const deadline = Date.now() + this.config.confirmTimeoutMs;
-    let firstCheck = true;
-    while (Date.now() < deadline) {
-      await sleep(
-        firstCheck
-          ? Math.min(1000, this.config.confirmPollMs ?? CONFIRM_POLL_MS)
-          : (this.config.confirmPollMs ?? CONFIRM_POLL_MS),
-      );
-      firstCheck = false;
-      let cd;
-      try {
-        cd = await getChainData(this.client, this.house);
-      } catch {
-        continue; // RPC blip/429 during confirm: keep waiting, don't abort
-      }
-      if (cd) {
-        if (cd.active && cd.commitment.equals(entry.chain.commitment)) {
-          log.info('CommitChain confirmed: chain active', { id: entry.meta.id });
-          return;
-        }
-        if (cd.nextSet && cd.nextCommitment.equals(entry.chain.commitment)) {
-          log.info('CommitChain confirmed: chain queued as next', { id: entry.meta.id });
-          return;
-        }
-        continue;
-      }
-      const c = await getChainCommitment(this.client, this.house);
-      if (c && c.equals(entry.chain.commitment)) {
-        log.info('CommitChain confirmed on-chain', { id: entry.meta.id });
-        return;
-      }
-      if (c === null) {
-        const rl = await getRevealsLeft(this.client, this.house);
-        if (rl !== null && rl >= entry.chain.total && !sync.active) {
-          log.info('CommitChain likely confirmed (revealsLeft)', { id: entry.meta.id, revealsLeft: rl });
-          entry.meta.status = 'active';
-          entry.meta.nextIndex = 0;
-          this._persist();
-          return;
-        }
-      }
-    }
-    log.warn('CommitChain not confirmed within timeout — will retry after cooldown. Check keeper is set on house (SetKeeper 0x5249530C) and wallet has TON.', {
-      id: entry.meta.id,
+  /**
+   * The keeper cannot commit chains (owner-only on-chain, so a stolen
+   * keeper key cannot author a known chain). Surface the prepared
+   * commitment in health + a throttled log line for the owner to commit
+   * from their wallet. The commitment is public data.
+   */
+  _announcePrepared(entry, reason) {
+    const now = Date.now();
+    if (now - this._lastOwnerCommitWarnAt < 10 * 60 * 1000) return;
+    this._lastOwnerCommitWarnAt = now;
+    log.warn('OWNER ACTION: commit the prepared fairness chain from the owner wallet (keeper cannot commit)', {
+      reason,
+      preparedCommitment: entry.meta.commitmentHex,
+      preparedReveals: entry.meta.total,
     });
   }
 
   // --- step 4: reveal ----------------------------------------------------------
+
+
+  /**
+   * Pre-reveal verification — the anti-leak gate. A reveal that bounces
+   * (wrong/stale head, entry already timeout-settled) publishes the next
+   * link while it is still assigned to a later entry; anyone can then
+   * grind a player seed against it and win. So before sending, re-read
+   * fresh state and refuse to send unless everything agrees:
+   *   - fresh chainData: commitment still ours, head still this nonce;
+   *   - pendingOf(head): entry exists, linkIndex not behind our position;
+   *   - deadline: not within the safety margin (race with TimeoutSettle);
+   *   - optional second RPC (verifyClient): chainData must agree.
+   * Returns 'ok' | 'gone' (entry left / state moved, resync) | 'held'
+   * (do not send this cycle). Past the deadline it timeout-settles the
+   * head itself (no secret involved) instead of racing a reveal.
+   */
+  async _verifyHead(sync, pending) {
+    const nonce = pending.oldest;
+    let cd = null;
+    try {
+      cd = await getChainData(this.client, this.house);
+    } catch (err) {
+      log.error('pre-reveal chainData read failed — holding reveal', { error: err.message });
+      return 'held';
+    }
+    if (cd) {
+      if (sync.commitment && !cd.commitment.equals(sync.commitment)) {
+        log.warn('commitment moved before reveal — resyncing instead of sending', {
+          commitment: shortHex(cd.commitment.toString('hex')),
+        });
+        sync._needsResync = true;
+        return 'gone';
+      }
+      if (cd.headNonce !== nonce || cd.pendingCount === 0) {
+        log.warn('head moved before reveal — resyncing instead of sending', {
+          expectedHead: nonce.toString(),
+          chainHead: cd.headNonce.toString(),
+          pendingCount: cd.pendingCount,
+        });
+        sync._needsResync = true;
+        return 'gone';
+      }
+      sync.chainData = cd;
+    }
+    if (this.verifyClient) {
+      let vcd = null;
+      try {
+        vcd = await getChainData(this.verifyClient, this.house);
+      } catch (err) {
+        log.error('verify-RPC read failed — holding reveal (fail closed)', { error: err.message });
+        return 'held';
+      }
+      if (!vcd || (cd && (!vcd.commitment.equals(cd.commitment)
+          || vcd.headNonce !== cd.headNonce
+          || vcd.pendingCount !== cd.pendingCount))) {
+        log.error('verify RPC disagrees with primary RPC — holding reveal (possible RPC manipulation)', {
+          primaryHead: cd?.headNonce?.toString() ?? null,
+          verifyHead: vcd?.headNonce?.toString() ?? null,
+        });
+        return 'held';
+      }
+    }
+    let info = null;
+    try {
+      info = await getPendingInfo(this.client, this.house, nonce);
+    } catch (err) {
+      log.error('pre-reveal pendingOf read failed — holding reveal', { error: err.message });
+      return 'held';
+    }
+    if (info === null) {
+      // Getter unavailable (pre-v4 house): cannot verify deadline/head.
+      // Proceeding is the old behaviour; warn loudly once per cycle path.
+      log.warn('pendingOf unavailable — revealing without head verification (degraded)');
+      return 'ok';
+    }
+    if (!info.found) {
+      log.warn('head entry no longer pending — resyncing instead of sending', {
+        nonce: nonce.toString(),
+      });
+      sync._needsResync = true;
+      return 'gone';
+    }
+    pending.headInfo = pendingInfoSubset(info);
+    this._notePendingInfo(pending.headInfo);
+    if (info.linkIndex < sync.nextIndex) {
+      log.error('pendingOf linkIndex behind keeper position — inconsistent RPC/state, holding reveal', {
+        linkIndex: info.linkIndex,
+        nextIndex: sync.nextIndex,
+      });
+      return 'held';
+    }
+    const secondsLeft = Number(info.deadline) - Math.floor(Date.now() / 1000);
+    const margin = this.config.revealDeadlineMarginSec ?? 15;
+    if (secondsLeft <= 0) {
+      // Past deadline: a reveal now races anyone's TimeoutSettle and a
+      // bounce would leak the link. Timeout-settle it ourselves (max
+      // payout / lottery reopen, link preserved for the next entry).
+      if (this._lastTimeoutSettle?.nonce === nonce
+          && Date.now() - this._lastTimeoutSettle.at < 30000) {
+        return 'held'; // already sent; wait for it to land
+      }
+      if (!this.config.dryRun && this.wallet) {
+        this._lastTimeoutSettle = { nonce, at: Date.now() };
+        log.warn('head past deadline — timeout-settling it instead of racing a reveal', {
+          ...pendingLogFields(pending.headInfo, nonce),
+        });
+        try {
+          await sendToHouse(this.client, this.wallet, this.config, buildTimeoutBody(nonce));
+        } catch (err) {
+          log.error('keeper TimeoutSettle send failed', { error: err.message });
+          return 'held';
+        }
+      }
+      sync._needsResync = true;
+      return 'gone';
+    }
+    if (secondsLeft <= margin) {
+      log.warn('head inside reveal deadline margin — holding reveal to avoid bounce leak', {
+        ...pendingLogFields(pending.headInfo, nonce),
+        marginSec: margin,
+      });
+      return 'held';
+    }
+    return 'ok';
+  }
 
   /**
    * Reveal for the oldest pending entry (any kind: single round, session
@@ -785,6 +865,9 @@ export class Keeper {
       }
       return 'dry-run';
     }
+
+    const verdict = await this._verifyHead(sync, pending);
+    if (verdict !== 'ok') return verdict; // 'gone' | 'held' — never send
 
     const prevCommitment = sync.commitment; // may be null in local mode
     const beforeRevealsLeft = sync.revealsLeft;
@@ -1037,30 +1120,6 @@ export class Keeper {
     let pending = await this._scanPending(sync, { enumerate: false });
     if (pending.pendingCount > 0) this._lastActivityAt = Date.now();
 
-    // Chain supply.
-    let prepared = this._preparedEntry();
-    const supply = decideChainSupply({
-      hasActiveChain: !!sync.active,
-      unknownChain: sync.unknownChain,
-      revealsLeft: sync.revealsLeft,
-      pendingCount: pending.pendingCount,
-      hasPreparedChain: !!prepared,
-      preparedCommitSent: !!prepared?.meta.commitSentAt,
-      unknownNextChain: sync.unknownNextChain,
-      rotateBelow: this.config.rotateBelow,
-    });
-    if (supply.generate && !prepared) {
-      prepared = this._generatePrepared();
-    }
-    if (supply.commit && prepared) {
-      await this._commitPrepared(prepared, sync);
-      this._lastActivityAt = Date.now();
-      // Re-sync: commit may have activated or queued the prepared chain.
-      sync = await this._syncChain();
-      pending = await this._scanPending(sync, { enumerate: false });
-      if (pending.pendingCount > 0) this._lastActivityAt = Date.now();
-    }
-
     // Reveals: drain FIFO queue, one confirmed link at a time.
     let revealed = 0;
     while (revealed < MAX_REVEALS_PER_CYCLE) {
@@ -1122,6 +1181,32 @@ export class Keeper {
       }
     }
 
+    // Chain supply AFTER reveals: generating/persisting a chain (and, in
+    // the old design, committing it) must never delay a reveal toward its
+    // deadline. The keeper only prepares; the owner commits (health +
+    // throttled log carry the prepared commitment).
+    let prepared = this._preparedEntry();
+    const preparedQueued = !!prepared && (
+      sync.active === prepared
+      || (sync.chainData?.nextSet
+        && sync.chainData.nextCommitment.equals(prepared.chain.commitment))
+    );
+    const supply = decideChainSupply({
+      hasActiveChain: !!sync.active,
+      unknownChain: sync.unknownChain,
+      revealsLeft: sync.revealsLeft,
+      pendingCount: pending.pendingCount,
+      hasPreparedChain: !!prepared,
+      preparedQueued,
+      unknownNextChain: sync.unknownNextChain,
+      rotateBelow: this.config.rotateBelow,
+    });
+    if (supply.generate && !prepared) {
+      prepared = this._generatePrepared();
+    }
+    const needsOwnerCommit = !!(supply.ownerCommit && prepared && !preparedQueued);
+    if (needsOwnerCommit) this._announcePrepared(prepared, supply.reason);
+
     // Kind enumeration for whatever is still pending (health +
     // head-timeout warning below), now that reveals are done.
     await this._fillDeferred(pending);
@@ -1179,7 +1264,9 @@ export class Keeper {
     const headInfo = pending.headInfo ?? null;
     const headDeadline = headInfo ? Number(headInfo.deadline) : null;
     this.health = {
-      ok: !(sync.unknownChain && (sync.revealsLeft === null || sync.revealsLeft > 0)),
+      ok: !(sync.unknownChain && (sync.revealsLeft === null || sync.revealsLeft > 0))
+        && !sync.unknownNextChain
+        && !needsOwnerCommit,
       revealsLeft: sync.revealsLeft,
       lastRevealAt: this.state.lastRevealAt,
       pendingSeen: pending.pendingCount,
@@ -1204,6 +1291,10 @@ export class Keeper {
         ? sync.nextChainQueued
         : !!prepared?.meta.commitSentAt,
       unknownNextChain: sync.unknownNextChain,
+      paused: !!sync.chainData?.paused,
+      preparedCommitment: prepared ? prepared.meta.commitmentHex : null,
+      preparedReveals: prepared ? prepared.meta.total : null,
+      needsOwnerCommit,
       network: this.config.network,
       dryRun: this.config.dryRun,
       unknownChain: sync.unknownChain,

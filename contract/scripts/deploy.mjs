@@ -71,8 +71,8 @@ Deploy steps (owner wallet required — this script sends nothing):
   5. SetDeadWallet (0x52495303), fund the bank with a jetton transfer to the
      house carrying forward-payload tag 0x52495346 ("RISF"), keep a TON
      float in the house for jetton-transfer messages.
-  6. Keeper commits the first hash chain: CommitChain (0x52495309)
-     {commitment:uint256, reveals:uint32} from the owner or keeper wallet
+  6. Keeper prepares the first hash chain; OWNER commits it: CommitChain (0x52495309)
+     {commitment:uint256, reveals:uint32} from the owner wallet only
      (see wrappers/chain.mjs buildChain). Play stays rejected (error 120)
      until a chain is active; pre-commit the next chain before the active
      one runs out. Then open play (Play attaches 0.005 TON, excess refunded

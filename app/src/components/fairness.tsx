@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Address } from "@ton/core";
 import { Panel, Pill } from "@/components/ui";
 import { checkBeta, checkRevealAncestry, parseUint256Hex, shortHex } from "@/lib/fairness";
+import { sameAddress } from "@/lib/chain";
 import { useFloor } from "@/lib/floor-store";
 
 /** Reveals left in the fairness chain, or the preparing state. */
@@ -81,16 +82,32 @@ function VerifyRow({ label, value }: { label: string; value: string | null }) {
  */
 export function VerifyPanel() {
   const verification = useFloor((s) => s.lastVerification);
-  if (!verification) return null;
+  const account = useFloor((s) => s.account);
+  // A round stored on this device belongs to the wallet that played
+  // it; never present another wallet's round as yours.
+  const mine = Boolean(
+    verification && account && verification.player && sameAddress(account, verification.player),
+  );
+  const revealOk = useMemo(() => {
+    if (!mine || !verification) return null;
+    const commitment = parseUint256Hex(verification.commitmentBefore);
+    const reveal = parseUint256Hex(verification.reveal);
+    // Ancestry distance is rounds queued ahead; cap the walk so a
+    // bogus stored commitment cannot spin the page hashing.
+    return commitment != null && reveal != null
+      ? checkRevealAncestry(commitment, reveal, 5000)
+      : null;
+  }, [mine, verification]);
+  if (!verification || !mine) return null;
 
-  const commitment = parseUint256Hex(verification.commitmentBefore);
   const reveal = parseUint256Hex(verification.reveal);
   const seed = parseUint256Hex(verification.playerSeed);
   const beta = parseUint256Hex(verification.beta);
-  const revealOk =
-    commitment != null && reveal != null ? checkRevealAncestry(commitment, reveal) : null;
   let betaOk: boolean | null = null;
-  if (beta != null && reveal != null && seed != null && verification.player) {
+  if (
+    beta != null && reveal != null && seed != null && verification.player &&
+    verification.game != null && verification.choice != null
+  ) {
     try {
       betaOk = checkBeta(
         beta,
@@ -98,8 +115,8 @@ export function VerifyPanel() {
         seed,
         Address.parse(verification.player),
         BigInt(verification.queryId),
-        BigInt(verification.game ?? 0),
-        BigInt(verification.choice ?? 0),
+        BigInt(verification.game),
+        BigInt(verification.choice),
       );
     } catch {
       betaOk = null;
@@ -135,7 +152,7 @@ export function VerifyPanel() {
                 ? "✓ The beta is exactly the hash of the reveal, your seed, your wallet and the round details, and the table result is drawn from that beta. Your seed helped decide it."
                 : "✗ The beta does not match the reveal and seed shown. Do not trust this round — tell the house."}
           </p>
-          <p className="text-xs text-muted">Payout {verification.payout} RISER, returned to your vault.</p>
+          <p className="text-xs text-muted">Payout read from the house: {verification.payout} RISER, returned to your vault. The commitment and your seed above were captured on this device before the reveal; the reveal and beta are read back from the house.</p>
         </>
       )}
     </div>
@@ -147,7 +164,14 @@ export function VerifyPanel() {
  * waits; after it, the maximum payout can be claimed by anyone.
  */
 export function PendingRoundBanner() {
-  const pending = useFloor((s) => s.pendingRound);
+  const storedPending = useFloor((s) => s.pendingRound);
+  const account = useFloor((s) => s.account);
+  // Only the wallet that sent the round sees its claim banner
+  // (records from before account tagging have no account: show them).
+  const pending =
+    storedPending && (!storedPending.account || sameAddress(storedPending.account, account))
+      ? storedPending
+      : null;
   const timeoutSettle = useFloor((s) => s.timeoutSettle);
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const [claiming, setClaiming] = useState(false);
@@ -234,15 +258,27 @@ export function SessionVerifyPanel({
 }) {
   const betaHex = session?.lastBeta ?? null;
   const revealHex = session?.lastReveal ?? null;
-  const seedHex = session?.playerSeed ?? proof?.seed ?? null;
-  if (!betaHex || !revealHex) return null;
+  // (no early return above the hooks below)
+  // This device's sent seed is the anchor; the house-read seed is
+  // only a fallback for a step sent elsewhere. A mismatch means the
+  // proof does not belong to this step.
+  const proofMine = Boolean(
+    proof && session && proof.sessionId === session.id &&
+      (!proof.account || sameAddress(proof.account, account)),
+  );
+  const seedHex = (proofMine ? proof?.seed : null) ?? session?.playerSeed ?? null;
   const beta = parseUint256Hex(betaHex);
   const reveal = parseUint256Hex(revealHex);
   const seed = parseUint256Hex(seedHex);
-  const commitment = parseUint256Hex(proof?.commitmentBefore);
-  const revealOk = commitment != null && reveal != null ? checkRevealAncestry(commitment, reveal) : null;
+  const commitment = parseUint256Hex(proofMine ? proof?.commitmentBefore : null);
+  const revealOk = useMemo(
+    () =>
+      commitment != null && reveal != null ? checkRevealAncestry(commitment, reveal, 5000) : null,
+    [commitment, reveal],
+  );
+  if (!betaHex || !revealHex) return null;
   let betaOk: boolean | null = null;
-  if (beta != null && reveal != null && seed != null && account && session && proof) {
+  if (beta != null && reveal != null && seed != null && account && session && proof && proofMine) {
     try {
       betaOk = checkSessionBeta(
         beta, reveal, seed, Address.parse(account),
@@ -255,8 +291,8 @@ export function SessionVerifyPanel({
   }
   return (
     <div className="grid gap-3 border-t border-line pt-3">
-      <p className="eyebrow">Check this step{proof ? ` · step ${proof.step}` : ""}</p>
-      <VerifyRow label="Commitment before the reveal" value={proof?.commitmentBefore ?? null} />
+      <p className="eyebrow">Check this step{proofMine && proof ? ` · step ${proof.step}` : ""}</p>
+      <VerifyRow label="Commitment before the reveal" value={proofMine ? (proof?.commitmentBefore ?? null) : null} />
       <VerifyRow label="House reveal" value={revealHex} />
       <VerifyRow label="Your seed for this step" value={seedHex} />
       <VerifyRow label="Step beta (reveal + your seed + hand details)" value={betaHex} />

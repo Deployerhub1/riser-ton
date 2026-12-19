@@ -13,7 +13,7 @@ import { beginCell } from '@ton/core';
 //             deadPending, pendingCount, headNonce, tailNonce
 //   Maps:     vault, pending, lastSettlement (empty maps = 0 bit each)
 //   Chain:    commitment, revealsLeft, totalReveals, active,
-//             nextCommitment, nextReveals, nextSet, ^V4
+//             nextCommitment, nextReveals, nextSet, paused, ^V4
 //   V4:       ^V4Counters, ^Chapel, ^Maps2, ^Maps3
 //   V4Counters: sessionNonce, sessionCount, lockNonce, lockedTotal,
 //             totalWeighted, rewardPerWeight, stakerUndistributed
@@ -98,6 +98,8 @@ export function houseInitData({ owner, keeper = owner }) {
     .storeUint(0n, 256) // nextCommitment
     .storeUint(0, 32) //   nextReveals
     .storeBit(false) //    nextSet
+    .storeBit(false) //    paused
+    .storeCoins(0n) //     refundOwed
     .storeRef(v4)
     .endCell();
   return beginCell()

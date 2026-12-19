@@ -2,6 +2,16 @@ tolk 1.5
 
 // CovenantHouse v5 — Covenant Floor (Riser) on TON.
 //
+// Dec 19, 2026 adversarial solvency audit fixes (tests/
+// adversarial-audit.test.mjs): rich-bounce recredit for outbound
+// jetton transfers (vault/bank/dead/buyback), jetton excesses
+// accepted, 512 queue cap on session actions + 512 session cap,
+// min attaches for dict-creating ops, lock minimum + per-owner cap,
+// refundOwed TON reserve (owner sweep cannot take pending refunds),
+// dead-wallet diversion guards, buyback exit op, lottery entries
+// no-merge with prefix totals + binary-search draw + cleanup op,
+// close-abandoned forfeit refused while player cannot act.
+//
 // v5 = v4 with the RTP retune in ../../RTP-v5-spec.md (94.5-95.5% RTP
 // per bet/table; companion math/assertions in scripts/rtp-v5.mjs):
 // every paytable below is the spec's v5 table, roulette gains column
@@ -110,7 +120,7 @@ const E_TOKEN_FIRST:      int = 115;
 const E_RESERVED:         int = 116;   // bank amount is reserved for pending payouts
 const E_TON_RESERVE:      int = 117;   // would dip into the house TON reserve
 const E_BAD_ADDRESS:      int = 118;   // token/wallet/keeper is owner, keeper, house or token
-const E_NOT_KEEPER:       int = 119;   // Reveal/CommitChain from a non-keeper (CommitChain: non owner-or-keeper)
+const E_NOT_KEEPER:       int = 119;   // Reveal from a non-keeper
 const E_NO_CHAIN:         int = 120;   // no active chain, or no unreserved link left
 const E_BAD_REVEAL:       int = 121;   // H(reveal) != commitment (incl. replayed reveals)
 const E_BAD_CHAIN:        int = 122;   // zero commitment or zero reveals
@@ -135,6 +145,9 @@ const E_TOO_MANY_ENTRIES: int = 140;   // lottery entry cap for the round
 const E_NOT_ABANDONED:    int = 141;   // CloseAbandoned before player deadline
 const E_QUEUE_FULL:       int = 142;   // pending queue at MAX_PENDING (single/lottery/start)
 const E_KEEPER_CANNOT_PLAY: int = 143; // keeper wallet may not play/enter (it knows future links)
+const E_PAUSED:           int = 144;   // owner paused new entries (leak/incident response)
+const E_TOO_MANY_SESSIONS:int = 145;   // active session cap (queue/dict bound)
+const E_TOO_MANY_LOCKS:   int = 146;   // per-owner lock cap (dict bound)
 
 // ===== Constants =====
 // Raw jetton units, 9 decimals assumed (1 token = 1_000_000_000).
@@ -160,6 +173,11 @@ const PENDING_TTL:    int = 600;            // base seconds until TimeoutSettle 
 const PENDING_QUEUE_GRACE: int = 15;        // extra deadline seconds per queued entry ahead
 const MAX_PENDING:    int = 512;            // cap on queued single/lottery/start entries
 const MAX_CHAIN_REVEALS: int = 100000;      // CommitChain length cap (rotation cannot be parked forever)
+const MAX_SESSIONS:     int = 512;          // active sessions cap (each can queue a reveal)
+const MAX_LOCKS_PER_OWNER: int = 64;        // lock entries per owner (dict/storage bound)
+const MIN_OP_TON:       coins = ton("0.01"); // min attach for state ops (storage rent buffer;
+// compute gas is already attach-funded: too little attach out-of-gases
+// before any state change, but dict entries rent against house TON)
 // Dead-burn batching: transfer accrued deadPending only once it reaches
 // 10,000 RISER = 10_000 * 10^9 raw units (owner FlushDead forces it).
 const DEAD_FLUSH_THRESHOLD: coins = 10000000000000;
@@ -276,6 +294,9 @@ struct (0x52495317) LotteryEnter {
     mode:       uint8       // 0 pay vault, 1 burn vault, 2 faith, 3 tithe scrolls
 }
 struct (0x52495318) CloseLottery        { } // owner only; queues draw reveal
+struct (0x5249531A) OwnerWithdrawBuyback { amount: coins } // owner: buyback pot -> owner jettons
+struct (0x5249531B) CleanupLottery      { fromId: uint64, count: uint16 } // anyone: delete old-round entries (<=128)
+struct (0x52495319) SetPaused           { paused: bool } // owner only; blocks NEW entries, reveals/timeouts still drain
 
 // TEP-74 inbound: sent by houseJettonWallet after a jetton transfer to us.
 //   0x7362d09c queryId:uint64 amount:coins sender:address forwardPayload
@@ -358,6 +379,11 @@ struct Chain {
     nextCommitment:   uint256   // pre-committed next chain; 0 if unset
     nextReveals:      uint32
     nextSet:          bool
+    paused:           bool      // owner incident pause: no new entries
+    refundOwed:       coins     // sum of (attached - allowance) over pending
+                                // entries: TON owed back to players, never
+                                // sweepable by OwnerWithdrawTon (lives here
+                                // because the Counters cell is full)
     v4:               Cell<V4>  // v4 state hangs off the chain cell
                                 // (root cell already uses its 4 refs)
 }
@@ -431,6 +457,14 @@ struct LotteryEntry {
     scrolls:    uint64      // entries (1 scroll = 1 chance)
     prev:       uint64
     next:       uint64
+    cumScrolls: uint64      // prefix total incl. this entry (binary-search draw)
+}
+// Per-player current-round lottery total (entries no longer merge, so
+// the draw can binary-search cumScrolls; this keeps myScrolls exact).
+struct LotteryMine {
+    entryId:    uint64      // player's latest entry id this round
+    round:      uint64
+    scrolls:    uint64      // player's total scrolls this round
 }
 struct V4Counters {
     sessionNonce: uint64
@@ -465,7 +499,7 @@ struct Maps3 {
     faith:      map<address, uint64>
     scrolls:    map<address, uint64>   // tithe scroll balance
     lotteryEntries: map<uint64, LotteryEntry>
-    lotteryEntryOf: map<address, uint64> // player's entry id (check round)
+    lotteryEntryOf: map<address, LotteryMine> // player's round total (check round)
 }
 struct V4 {
     counters:   Cell<V4Counters>
@@ -513,6 +547,12 @@ fun vaultOfStorage(maps: Maps, who: address): coins {
     val r = maps.vault.get(who);
     if (!r.isFound) { return 0; }
     return r.loadValue();
+}
+// Zero balances delete the dict entry (storage rent bound).
+fun setVault(maps: Maps, who: address, amount: coins): Maps {
+    if (amount == 0) { maps.vault.delete(who); }
+    else { maps.vault.set(who, amount); }
+    return maps;
 }
 
 // H(x) for chain links: hash of the single-field cell (x:uint256).
@@ -588,10 +628,17 @@ fun maybeActivateNext(chain: Chain, pendingCount: int): Chain {
 // other TON already committed to leave in this transaction
 // (extraOutboundTon, e.g. a dead-burn jetton message). Never throws and
 // never blocks settlement: if the cap leaves nothing, no refund is sent.
-fun sendAttachRefund(player: address, attached: coins, extraOutboundTon: coins) {
+fun refundOwedOf(attached: coins): coins {
+    if (attached <= REFUND_ALLOWANCE) { return 0; }
+    return attached - REFUND_ALLOWANCE;
+}
+// owedFloor = refundOwed still owed to OTHER pending entries; a refund
+// must never consume TON already owed to a different player.
+fun sendAttachRefund(player: address, attached: coins, extraOutboundTon: coins,
+                     owedFloor: coins) {
     if (attached <= REFUND_ALLOWANCE) { return; }
     var refund = attached - REFUND_ALLOWANCE;
-    val floor = REFUND_RESERVE + extraOutboundTon;
+    val floor = REFUND_RESERVE + extraOutboundTon + owedFloor;
     val bal = contract.getOriginalBalance();
     if (bal <= floor) { return; }
     val avail = bal - floor;
@@ -974,6 +1021,16 @@ fun computeMultX100(game: int, choice: int, picks: int, beta: int): int {
 }
 
 // ===== Outbound jetton transfer (TEP-74) =====
+// Rich bounce: if the house jetton wallet rejects the transfer, the
+// bounce carries the full original body (amount, destination, and the
+// kind encoded in queryId's top byte), so onBouncedMessage can
+// recredit exactly what was debited. Kinds: 1 vault withdraw,
+// 2 owner bank, 3 dead flush, 4 owner buyback. Low 56 bits carry a
+// caller nonce (round queryId) for tracing; uniqueness is not needed.
+const OUT_VAULT:   int = 1;
+const OUT_BANK:    int = 2;
+const OUT_DEAD:    int = 3;
+const OUT_BUYBACK: int = 4;
 fun sendJettonTransfer(wallet: address, amount: coins, destination: address,
                        queryId: int, value: coins, forwardTonAmount: coins) {
     val body = beginCell()
@@ -987,7 +1044,7 @@ fun sendJettonTransfer(wallet: address, amount: coins, destination: address,
         .storeBool(false)                    // forwardPayload: inline, empty
         .endCell();
     val msg = createMessage({
-        bounce: BounceMode.Only256BitsOfBody,
+        bounce: BounceMode.RichBounceOnlyRootCell,
         value: value,
         dest: wallet,
         body: body,
@@ -1392,14 +1449,16 @@ fun applyPayout(cnt: Counters, cfg: Config, maps: Maps, v4c: V4Counters,
                 cnt.burned += flushAmount;
                 deadFlushTon = DEAD_MSG_TON;
                 sendJettonTransfer(cfg.houseJettonWallet, flushAmount,
-                    cfg.deadWallet, burnQueryId, DEAD_MSG_TON, 0);
+                    cfg.deadWallet,
+                    (OUT_DEAD << 56) | (burnQueryId & 0x00FFFFFFFFFFFFFF),
+                    DEAD_MSG_TON, 0);
             }
         } else {
             cnt.bank -= payout + stakerPart + buybackPart;
         }
     }
     if (payout > 0) {
-        maps.vault.set(player, vaultOfStorage(maps, player) + payout);
+        maps = setVault(maps, player, vaultOfStorage(maps, player) + payout);
     }
     return (cnt, maps, v4c, deadFlushTon, payout);
 }
@@ -1423,12 +1482,12 @@ fun recordLast(maps: Maps, player: address, queryId: int, beta: int,
 
 // Enqueue one reveal request at the tail of the FIFO pending queue.
 // Caller checks chain availability and moves reserved/stake first.
-// Returns (cnt, maps, queryId).
+// Returns (cnt, maps, chain, queryId).
 fun enqueuePending(cnt: Counters, maps: Maps, chain: Chain, player: address,
                    stake: coins, game: int, choice: int, picks: int,
                    playerSeed: int, attached: coins, maxPayout: coins,
                    kind: int, sessionId: int, action: int, arg: int)
-        : (Counters, Maps, int) {
+        : (Counters, Maps, Chain, int) {
     cnt.nonce += 1;
     val queryId = cnt.nonce;
     val linkIndex = (chain.totalReveals - chain.revealsLeft) + cnt.pendingCount;
@@ -1467,12 +1526,13 @@ fun enqueuePending(cnt: Counters, maps: Maps, chain: Chain, player: address,
     }
     cnt.tailNonce = queryId;
     cnt.pendingCount += 1;
-    return (cnt, maps, queryId);
+    chain.refundOwed += refundOwedOf(attached);
+    return (cnt, maps, chain, queryId);
 }
 
 // Unlink + delete a pending entry (any position).
-fun unlinkPending(cnt: Counters, maps: Maps, queryId: int, p: Pending)
-        : (Counters, Maps) {
+fun unlinkPending(cnt: Counters, maps: Maps, chain: Chain, queryId: int,
+                  p: Pending): (Counters, Maps, Chain) {
     maps.pending.delete(queryId);
     if (p.prev != 0) {
         val prevFound = maps.pending.get(p.prev);
@@ -1495,7 +1555,10 @@ fun unlinkPending(cnt: Counters, maps: Maps, queryId: int, p: Pending)
         cnt.tailNonce = p.prev;
     }
     cnt.pendingCount -= 1;
-    return (cnt, maps);
+    val owed = refundOwedOf(p.extra.load().attached);
+    chain.refundOwed = chain.refundOwed >= owed
+        ? chain.refundOwed - owed : 0;
+    return (cnt, maps, chain);
 }
 
 // ===== Locks / staking helpers =====
@@ -1566,6 +1629,13 @@ fun onInternalMessage(in: InMessage) {
     var maps2 = v4.maps2.load();
     var maps3 = v4.maps3.load();
 
+    // --- Jetton excesses (TEP-74): wallet returns leftover TON after an
+    // outbound transfer. Accept silently; anyone else sending this op
+    // changes nothing (their TON just joins the float).
+    if (op == 0xd53276db) {
+        return;
+    }
+
     // --- Jetton transfer notification (deposit / fund bank) ---
     if (op == 0x7362d09c) {
         assert (cfg.walletSet && sender == cfg.houseJettonWallet)
@@ -1588,12 +1658,12 @@ fun onInternalMessage(in: InMessage) {
             val haveScrolls: int = scrollBal.isFound ? scrollBal.loadValue() : 0;
             maps3.scrolls.set(from, haveScrolls + titheScrollsFor(paid));
             if (remainder > 0) {
-                maps.vault.set(from, vaultOfStorage(maps, from) + remainder);
+                maps = setVault(maps, from, vaultOfStorage(maps, from) + remainder);
             }
         } else {
             // TAG_DEPOSIT, unknown/absent payload, or a non-owner using the
             // fund tag: credit the sender's vault. Funds must never vanish.
-            maps.vault.set(from, vaultOfStorage(maps, from) + amount);
+            maps = setVault(maps, from, vaultOfStorage(maps, from) + amount);
         }
         persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
         return;
@@ -1604,11 +1674,17 @@ fun onInternalMessage(in: InMessage) {
         assert (sender == s.owner) throw E_NOT_OWNER;
         val token = body.loadAddress();
         assert (token != s.owner && token != s.keeper
-            && token != contract.getAddress()) throw E_BAD_ADDRESS;
+            && token != contract.getAddress()
+            && (!cfg.deadSet || token != cfg.deadWallet)) throw E_BAD_ADDRESS;
         if (cfg.tokenSet) {
-            // Correction window only: wallet not set, no bank, no plays.
+            // Correction window only: wallet not set and no money moved
+            // anywhere (vault credits are impossible before walletSet,
+            // so every pot must still be zero).
             assert (!cfg.walletSet && cnt.bank == 0 && cnt.nonce == 0
-                && cnt.reserved == 0) throw E_ALREADY_SET;
+                && cnt.reserved == 0 && cnt.stakerPot == 0
+                && cnt.buybackBalance == 0 && cnt.deadPending == 0
+                && v4c.lockedTotal == 0 && chapel.lotteryPot == 0)
+                throw E_ALREADY_SET;
         }
         cfg.jettonMaster = token;
         cfg.tokenSet = true;
@@ -1622,7 +1698,8 @@ fun onInternalMessage(in: InMessage) {
         val wallet = body.loadAddress();
         assert (wallet != s.owner && wallet != s.keeper
             && wallet != contract.getAddress()
-            && wallet != cfg.jettonMaster) throw E_BAD_ADDRESS;
+            && wallet != cfg.jettonMaster
+            && (!cfg.deadSet || wallet != cfg.deadWallet)) throw E_BAD_ADDRESS;
         cfg.houseJettonWallet = wallet;
         cfg.walletSet = true;
         persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
@@ -1631,7 +1708,17 @@ fun onInternalMessage(in: InMessage) {
     if (op == 0x52495303) {                           // SetDeadWallet
         assert (sender == s.owner) throw E_NOT_OWNER;
         val dead = body.loadAddress();
-        assert (dead != contract.getAddress()) throw E_BAD_ADDRESS;
+        // The dead cut is players' burn share: it must never point at
+        // the owner/keeper/house/token/house jetton wallet, and once
+        // any dead amount has accrued or burned the destination locks
+        // (correct a wrong dead wallet only before play starts).
+        assert (dead != contract.getAddress() && dead != s.owner
+            && dead != s.keeper
+            && (!cfg.tokenSet || dead != cfg.jettonMaster)
+            && (!cfg.walletSet || dead != cfg.houseJettonWallet))
+            throw E_BAD_ADDRESS;
+        assert (!cfg.deadSet
+            || (cnt.deadPending == 0 && cnt.burned == 0)) throw E_ALREADY_SET;
         cfg.deadWallet = dead;
         cfg.deadSet = true;
         persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
@@ -1642,14 +1729,37 @@ fun onInternalMessage(in: InMessage) {
         val keeper = body.loadAddress();
         assert (keeper != contract.getAddress()
             && (!cfg.tokenSet || keeper != cfg.jettonMaster)
-            && (!cfg.walletSet || keeper != cfg.houseJettonWallet))
+            && (!cfg.walletSet || keeper != cfg.houseJettonWallet)
+            && (!cfg.deadSet || keeper != cfg.deadWallet))
             throw E_BAD_ADDRESS;
+        // A wallet that already holds a live session or a current-round
+        // lottery entry must not become keeper: it would learn future
+        // links while its own outcome is still undecided.
+        assert (!maps2.sessions.get(keeper).isFound) throw E_BAD_ADDRESS;
+        val keeperEntry = maps3.lotteryEntryOf.get(keeper);
+        if (keeperEntry.isFound) {
+            assert (keeperEntry.loadValue().round != chapel.lotteryRound)
+                throw E_BAD_ADDRESS;
+        }
         s.keeper = keeper;
         persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
         return;
     }
 
-    // --- Commit a hash chain (owner or keeper) ---
+    // --- Owner pause: stop NEW entries (leak/incident response) ---
+    // Reveal and TimeoutSettle keep working so pending entries drain at
+    // their committed outcomes / max payout; Play, StartSession,
+    // reveal-needing SessionAction, LotteryEnter and CloseLottery refuse.
+    // Without this, a leaked chain stays bettable until it exhausts or
+    // the owner can force-rotate with an empty queue.
+    if (op == 0x52495319) {                           // SetPaused
+        assert (sender == s.owner) throw E_NOT_OWNER;
+        chain.paused = body.loadBool();
+        persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
+        return;
+    }
+
+    // --- Commit a hash chain (owner only; keeper prepares + reveals) ---
     // Rules (exact):
     //   * commitment != 0 and reveals > 0, else E_BAD_CHAIN.
     //   * Optional trailing force bit: owner only, pendingCount == 0;
@@ -1664,7 +1774,13 @@ fun onInternalMessage(in: InMessage) {
     //     in the Reveal that exhausts the current chain with no rounds
     //     left pending (see maybeActivateNext).
     if (op == 0x52495309) {                           // CommitChain
-        assert (sender == s.owner || sender == s.keeper) throw E_NOT_KEEPER;
+        // OWNER ONLY. The keeper key is a hot key on a server: if it could
+        // commit chains, whoever steals it could commit a chain THEY
+        // generated (and therefore know every link of), wait for it to
+        // activate, and win rounds at will from a fresh wallet. The keeper
+        // only prepares chains and reveals; the owner commits the prepared
+        // commitment from their own wallet.
+        assert (sender == s.owner) throw E_NOT_OWNER;
         val commitment = body.loadUint(256);
         val reveals = body.loadUint(32);
         var force = false;
@@ -1678,6 +1794,12 @@ fun onInternalMessage(in: InMessage) {
             chain.revealsLeft = reveals;
             chain.totalReveals = reveals;
             chain.active = true;
+            // Force-rotation is the leak/garbage recovery path, so it also
+            // DROPS any queued next chain: a leaked or unknown next chain
+            // must never activate later behind the owner's back.
+            chain.nextCommitment = 0;
+            chain.nextReveals = 0;
+            chain.nextSet = false;
         } else if ((!chain.active || chain.revealsLeft == 0)
                    && cnt.pendingCount == 0) {
             chain.commitment = commitment;
@@ -1697,15 +1819,18 @@ fun onInternalMessage(in: InMessage) {
     // --- Withdraw vault balance as jettons ---
     if (op == 0x52495304) {
         assert (cfg.walletSet) throw E_WALLET_NOT_SET;
+        // Attach must fund the outbound jetton message; otherwise each
+        // withdraw drains the house TON float (excess returns to house).
+        assert (in.valueCoins >= JETTON_MSG_TON) throw E_TOO_LITTLE_TON;
         val amount = body.loadCoins();
         assert (amount > 0) throw E_ZERO_AMOUNT;
         val bal = vaultOfStorage(maps, sender);
         assert (bal >= amount) throw E_INSUFFICIENT_VAULT;
-        maps.vault.set(sender, bal - amount);
+        maps = setVault(maps, sender, bal - amount);
         persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
         // 1 nanoton forward amount triggers the recipient's notification.
-        sendJettonTransfer(cfg.houseJettonWallet, amount, sender, 0,
-            JETTON_MSG_TON, 1);
+        sendJettonTransfer(cfg.houseJettonWallet, amount, sender,
+            OUT_VAULT << 56, JETTON_MSG_TON, 1);
         return;
     }
 
@@ -1716,6 +1841,7 @@ fun onInternalMessage(in: InMessage) {
         // a fresh wallet remain a trust/monitoring matter, see
         // RANDOMNESS-SECURITY.md.)
         assert (sender != s.keeper) throw E_KEEPER_CANNOT_PLAY;
+        assert (!chain.paused) throw E_PAUSED;
         assert (cnt.pendingCount < MAX_PENDING) throw E_QUEUE_FULL;
         assert (cfg.tokenSet) throw E_TOKEN_NOT_SET;
         assert (cfg.walletSet) throw E_WALLET_NOT_SET;
@@ -1743,14 +1869,15 @@ fun onInternalMessage(in: InMessage) {
         // including this game's.
         assert (cnt.bank + stake >= cnt.reserved + maxPay) throw E_BANK_TOO_LOW;
 
-        maps.vault.set(sender, bal - stake);
+        maps = setVault(maps, sender, bal - stake);
         cnt.bank += stake;
         cnt.reserved += maxPay;
-        val (cntQ, mapsQ, queryIdQ) = enqueuePending(cnt, maps, chain, sender,
+        val (cntQ, mapsQ, chainQ, queryIdQ) = enqueuePending(cnt, maps, chain, sender,
             stake, game, choice, picks, playerSeed, in.valueCoins, maxPay,
             KIND_SINGLE, 0, 0, 0);
         cnt = cntQ;
         maps = mapsQ;
+        chain = chainQ;
         persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
         return;
     }
@@ -1773,9 +1900,10 @@ fun onInternalMessage(in: InMessage) {
 
         chain.commitment = reveal;
         chain.revealsLeft -= 1;
-        val (cntU, mapsU) = unlinkPending(cnt, maps, queryId, p);
+        val (cntU, mapsU, chainU) = unlinkPending(cnt, maps, chain, queryId, p);
         cnt = cntU;
         maps = mapsU;
+        chain = chainU;
 
         if (extra.kind == KIND_SINGLE) {
             cnt.reserved -= extra.maxPayout;
@@ -1791,7 +1919,7 @@ fun onInternalMessage(in: InMessage) {
                 multX100, false);
             chain = maybeActivateNext(chain, cnt.pendingCount);
             persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
-            sendAttachRefund(p.player, extra.attached, deadTon);
+            sendAttachRefund(p.player, extra.attached, deadTon, chain.refundOwed);
             return;
         }
 
@@ -1799,24 +1927,24 @@ fun onInternalMessage(in: InMessage) {
             // Draw: one winning scroll out of lotteryTotalScrolls.
             val beta = lotteryBetaFor(reveal, chapel.lotteryRound,
                 chapel.lotteryTotalScrolls);
-            var winning = rand(beta, 0, chapel.lotteryTotalScrolls);
-            var entryId = chapel.lotteryHead;
+            val winning = rand(beta, 0, chapel.lotteryTotalScrolls);
+            // Entries are contiguous ids head..tail with prefix totals
+            // cumScrolls; binary-search the first cumScrolls > winning.
+            // (Linear scan measured 2.47M gas at the 1000-entry cap.)
+            var lo = chapel.lotteryHead;
+            var hi = chapel.lotteryTail;
             var winner = p.player; // overwritten below; entries exist
-            while (entryId != 0) {
-                val ef = maps3.lotteryEntries.get(entryId);
-                if (!ef.isFound) { entryId = 0; }
-                else {
-                    val entry = ef.loadValue();
-                    if (winning < entry.scrolls) {
-                        winner = entry.player;
-                        chapel.lastWinnerEntryId = entryId;
-                        entryId = 0;
-                    } else {
-                        winning -= entry.scrolls;
-                        entryId = entry.next;
-                    }
-                }
+            while (lo < hi) {
+                val mid = (lo + hi) / 2;
+                val mf = maps3.lotteryEntries.get(mid);
+                assert (mf.isFound) throw E_NO_ENTRIES;
+                if (mf.loadValue().cumScrolls > winning) { hi = mid; }
+                else { lo = mid + 1; }
             }
+            val wf = maps3.lotteryEntries.get(lo);
+            assert (wf.isFound) throw E_NO_ENTRIES;
+            winner = wf.loadValue().player;
+            chapel.lastWinnerEntryId = lo;
             val prize = chapel.lotteryPot * 90 / 100;
             val carry = chapel.lotteryPot - prize;
             chapel.lastPrize = prize;
@@ -1829,11 +1957,11 @@ fun onInternalMessage(in: InMessage) {
             chapel.lotteryHead = 0;
             chapel.lotteryTail = 0;
             if (prize > 0) {
-                maps.vault.set(winner, vaultOfStorage(maps, winner) + prize);
+                maps = setVault(maps, winner, vaultOfStorage(maps, winner) + prize);
             }
             chain = maybeActivateNext(chain, cnt.pendingCount);
             persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
-            sendAttachRefund(p.player, extra.attached, 0);
+            sendAttachRefund(p.player, extra.attached, 0, chain.refundOwed);
             return;
         }
 
@@ -2171,7 +2299,7 @@ fun onInternalMessage(in: InMessage) {
                 actual, actual * 100 / sess.wagered, false);
             chain = maybeActivateNext(chain, cnt.pendingCount);
             persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
-            sendAttachRefund(p.player, extra.attached, deadTon);
+            sendAttachRefund(p.player, extra.attached, deadTon, chain.refundOwed);
             return;
         }
         sess.phase = PHASE_PLAYER;
@@ -2180,7 +2308,7 @@ fun onInternalMessage(in: InMessage) {
         maps2.sessions.set(p.player, sess);
         chain = maybeActivateNext(chain, cnt.pendingCount);
         persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
-        sendAttachRefund(p.player, extra.attached, 0);
+        sendAttachRefund(p.player, extra.attached, 0, chain.refundOwed);
         return;
     }
 
@@ -2190,6 +2318,7 @@ fun onInternalMessage(in: InMessage) {
     // refunded, chain link NOT consumed). A lottery draw instead
     // reopens the round for entries (no prize invented, pot intact).
     if (op == 0x5249530B || op == 0x52495306) {
+        assert (in.valueCoins >= MIN_OP_TON) throw E_TOO_LITTLE_TON;
         val queryId = body.loadUint(64);
         val found = maps.pending.get(queryId);
         assert (found.isFound) throw E_NO_PENDING;
@@ -2197,15 +2326,16 @@ fun onInternalMessage(in: InMessage) {
         val extra = p.extra.load();
         assert (blockchain.now() > p.deadline) throw E_TOO_EARLY;
 
-        val (cntU, mapsU) = unlinkPending(cnt, maps, queryId, p);
+        val (cntU, mapsU, chainU) = unlinkPending(cnt, maps, chain, queryId, p);
         cnt = cntU;
         maps = mapsU;
+        chain = chainU;
 
         if (extra.kind == KIND_LOTTERY) {
             chapel.lotteryState = 0; // reopen; closer may close again
             chain = maybeActivateNext(chain, cnt.pendingCount);
             persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
-            sendAttachRefund(p.player, extra.attached, 0);
+            sendAttachRefund(p.player, extra.attached, 0, chain.refundOwed);
             return;
         }
         if (extra.kind == KIND_SESSION) {
@@ -2225,25 +2355,26 @@ fun onInternalMessage(in: InMessage) {
                 actual, actual * 100 / sess.wagered, true);
             chain = maybeActivateNext(chain, cnt.pendingCount);
             persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
-            sendAttachRefund(p.player, extra.attached, deadTon);
+            sendAttachRefund(p.player, extra.attached, deadTon, chain.refundOwed);
             return;
         }
         cnt.reserved -= extra.maxPayout;
         cnt.bank -= extra.maxPayout;
-        maps.vault.set(p.player,
+        maps = setVault(maps, p.player,
             vaultOfStorage(maps, p.player) + extra.maxPayout);
         maps = recordLast(maps, p.player, queryId, 0, 0, extra.playerSeed,
             p.game, p.choice, p.stake, extra.maxPayout,
             extra.maxPayout * 100 / p.stake, true);
         chain = maybeActivateNext(chain, cnt.pendingCount);
         persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
-        sendAttachRefund(p.player, extra.attached, 0);
+        sendAttachRefund(p.player, extra.attached, 0, chain.refundOwed);
         return;
     }
 
     // --- Owner flushes accrued dead cut below the batch threshold ---
     if (op == 0x5249530D) {                           // FlushDead
         assert (sender == s.owner) throw E_NOT_OWNER;
+        assert (in.valueCoins >= DEAD_MSG_TON) throw E_TOO_LITTLE_TON;
         assert (cfg.walletSet) throw E_WALLET_NOT_SET;
         assert (cfg.deadSet) throw E_BAD_ADDRESS;
         assert (cnt.deadPending > 0) throw E_ZERO_AMOUNT;
@@ -2252,7 +2383,7 @@ fun onInternalMessage(in: InMessage) {
         cnt.burned += flushAmount;
         persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
         sendJettonTransfer(cfg.houseJettonWallet, flushAmount,
-            cfg.deadWallet, 0, DEAD_MSG_TON, 0);
+            cfg.deadWallet, OUT_DEAD << 56, DEAD_MSG_TON, 0);
         return;
     }
 
@@ -2261,14 +2392,15 @@ fun onInternalMessage(in: InMessage) {
         assert (sender == s.owner) throw E_NOT_OWNER;
         assert (cfg.tokenSet) throw E_TOKEN_NOT_SET;
         assert (cfg.walletSet) throw E_WALLET_NOT_SET;
+        assert (in.valueCoins >= JETTON_MSG_TON) throw E_TOO_LITTLE_TON;
         val amount = body.loadCoins();
         assert (amount > 0) throw E_ZERO_AMOUNT;
         // Pending games have first claim: bank must keep covering reserved.
         assert (amount <= cnt.bank - cnt.reserved) throw E_RESERVED;
         cnt.bank -= amount;
         persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
-        sendJettonTransfer(cfg.houseJettonWallet, amount, s.owner, 0,
-            JETTON_MSG_TON, 1);
+        sendJettonTransfer(cfg.houseJettonWallet, amount, s.owner,
+            OUT_BANK << 56, JETTON_MSG_TON, 1);
         return;
     }
 
@@ -2278,14 +2410,34 @@ fun onInternalMessage(in: InMessage) {
         val amount = body.loadCoins();
         assert (amount > 0) throw E_ZERO_AMOUNT;
         // contract balance here includes the TON attached to this message;
-        // after sending `amount` out, at least TON_RESERVE must remain.
-        assert (contract.getOriginalBalance() - amount >= TON_RESERVE) throw E_TON_RESERVE;
+        // after sending `amount` out, at least TON_RESERVE plus every
+        // pending player's owed attach refund must remain.
+        assert (contract.getOriginalBalance() - amount
+            >= TON_RESERVE + chain.refundOwed) throw E_TON_RESERVE;
         val msg = createMessage({
             bounce: BounceMode.Only256BitsOfBody,
             value: amount,
             dest: s.owner,
         });
         msg.send(SEND_MODE_REGULAR);
+        return;
+    }
+
+    // --- Owner withdraws the buyback pot (5% loss share) ---
+    // Previously buybackBalance accrued with no exit at all: jettons
+    // locked forever. Owner-run buyback (buy/burn off-contract) is the
+    // documented process; the amount can never exceed the pot.
+    if (op == 0x5249531A) {                           // OwnerWithdrawBuyback
+        assert (sender == s.owner) throw E_NOT_OWNER;
+        assert (cfg.walletSet) throw E_WALLET_NOT_SET;
+        assert (in.valueCoins >= JETTON_MSG_TON) throw E_TOO_LITTLE_TON;
+        val amount = body.loadCoins();
+        assert (amount > 0) throw E_ZERO_AMOUNT;
+        assert (amount <= cnt.buybackBalance) throw E_RESERVED;
+        cnt.buybackBalance -= amount;
+        persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
+        sendJettonTransfer(cfg.houseJettonWallet, amount, s.owner,
+            OUT_BUYBACK << 56, JETTON_MSG_TON, 1);
         return;
     }
 
@@ -2298,7 +2450,9 @@ fun onInternalMessage(in: InMessage) {
     // first card). Optional trailing arg:uint16 = mines mine count.
     if (op == 0x5249530E) {                           // StartSession
         assert (sender != s.keeper) throw E_KEEPER_CANNOT_PLAY;
+        assert (!chain.paused) throw E_PAUSED;
         assert (cnt.pendingCount < MAX_PENDING) throw E_QUEUE_FULL;
+        assert (v4c.sessionCount < MAX_SESSIONS) throw E_TOO_MANY_SESSIONS;
         assert (cfg.tokenSet) throw E_TOKEN_NOT_SET;
         assert (cfg.walletSet) throw E_WALLET_NOT_SET;
         assert (in.valueCoins >= MIN_PLAY_TON) throw E_TOO_LITTLE_TON;
@@ -2329,7 +2483,7 @@ fun onInternalMessage(in: InMessage) {
         // link so the first pick can always be queued.
         assert (chain.active && chain.revealsLeft > cnt.pendingCount)
             throw E_NO_CHAIN;
-        maps.vault.set(sender, bal - escrow);
+        maps = setVault(maps, sender, bal - escrow);
         cnt.bank += escrow;
         cnt.reserved += reserve;
         v4c.sessionNonce += 1;
@@ -2360,16 +2514,17 @@ fun onInternalMessage(in: InMessage) {
         if (game == GAME_MINES) {
             maps2.sessions.set(sender, sess);
             persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
-            sendAttachRefund(sender, in.valueCoins, 0);
+            sendAttachRefund(sender, in.valueCoins, 0, chain.refundOwed);
             return;
         }
         sess.step = 1;
         sess.phase = PHASE_REVEAL;
-        val (cntQ, mapsQ, queryId) = enqueuePending(cnt, maps, chain, sender,
+        val (cntQ, mapsQ, chainQ, queryId) = enqueuePending(cnt, maps, chain, sender,
             stake, game, ACT_DEAL, 0, playerSeed, in.valueCoins, reserve,
             KIND_SESSION, sess.id, ACT_DEAL, 0);
         cnt = cntQ;
         maps = mapsQ;
+        chain = chainQ;
         sess.pendingQueryId = queryId;
         maps2.sessions.set(sender, sess);
         persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
@@ -2415,7 +2570,7 @@ fun onInternalMessage(in: InMessage) {
                 proof.lastReveal, proof.playerSeed, sess.game, action,
                 sess.wagered, actual, actual * 100 / sess.wagered, false);
             persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
-            sendAttachRefund(sender, in.valueCoins, deadTon);
+            sendAttachRefund(sender, in.valueCoins, deadTon, chain.refundOwed);
             return;
         }
         if ((sess.game == GAME_HOLDEM || sess.game == GAME_HEADSUP)
@@ -2431,7 +2586,7 @@ fun onInternalMessage(in: InMessage) {
                 proof.lastReveal, proof.playerSeed, sess.game, action,
                 sess.wagered, actual, 0, false);
             persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
-            sendAttachRefund(sender, in.valueCoins, deadTon);
+            sendAttachRefund(sender, in.valueCoins, deadTon, chain.refundOwed);
             return;
         }
         if (action == ACT_STAND && sess.game == GAME_BLACKJACK
@@ -2441,7 +2596,7 @@ fun onInternalMessage(in: InMessage) {
             sess.deadline = blockchain.now() + PLAYER_TTL;
             maps2.sessions.set(sender, sess);
             persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
-            sendAttachRefund(sender, in.valueCoins, 0);
+            sendAttachRefund(sender, in.valueCoins, 0, chain.refundOwed);
             return;
         }
         if (action == ACT_STAND && sess.game == GAME_TWOSEAT && !activeB
@@ -2451,10 +2606,16 @@ fun onInternalMessage(in: InMessage) {
             sess.deadline = blockchain.now() + PLAYER_TTL;
             maps2.sessions.set(sender, sess);
             persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
-            sendAttachRefund(sender, in.valueCoins, 0);
+            sendAttachRefund(sender, in.valueCoins, 0, chain.refundOwed);
             return;
         }
 
+        // Reveal-needing actions queue a new reveal against the chain:
+        // refused while paused (cashout/fold/stand-advance above still work).
+        // Queue cap applies here too: this was the one enqueue path with
+        // no MAX_PENDING check, so session actions could flood past 512.
+        assert (!chain.paused) throw E_PAUSED;
+        assert (cnt.pendingCount < MAX_PENDING) throw E_QUEUE_FULL;
         // --- validate reveal-needing actions + extra escrows ---
         var extraEscrow: coins = 0;
         if (sess.game == GAME_HILO) {
@@ -2492,7 +2653,7 @@ fun onInternalMessage(in: InMessage) {
         if (extraEscrow > 0) {
             val bal = vaultOfStorage(maps, sender);
             assert (bal >= extraEscrow) throw E_INSUFFICIENT_VAULT;
-            maps.vault.set(sender, bal - extraEscrow);
+            maps = setVault(maps, sender, bal - extraEscrow);
             cnt.bank += extraEscrow;
             sess.wagered += extraEscrow;
             if (action == ACT_DOUBLE) { ex.flags |= 1; }
@@ -2502,11 +2663,12 @@ fun onInternalMessage(in: InMessage) {
         }
         sess.step += 1;
         sess.phase = PHASE_REVEAL;
-        val (cntQ, mapsQ, queryId) = enqueuePending(cnt, maps, chain, sender,
+        val (cntQ, mapsQ, chainQ, queryId) = enqueuePending(cnt, maps, chain, sender,
             sess.stake, sess.game, action, 0, playerSeed, in.valueCoins,
             sess.reservedAmt, KIND_SESSION, sess.id, action, arg);
         cnt = cntQ;
         maps = mapsQ;
+        chain = chainQ;
         sess.pendingQueryId = queryId;
         maps2.sessions.set(sender, sess);
         persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
@@ -2518,6 +2680,7 @@ fun onInternalMessage(in: InMessage) {
     // >=1 hit, else 0), other games forfeit the wager (loss split
     // applies). Awaiting-reveal sessions use TimeoutSettle.
     if (op == 0x52495310) {                           // CloseAbandoned
+        assert (in.valueCoins >= MIN_OP_TON) throw E_TOO_LITTLE_TON;
         val player = body.loadAddress();
         val sessFound = maps2.sessions.get(player);
         assert (sessFound.isFound) throw E_NO_SESSION;
@@ -2531,6 +2694,16 @@ fun onInternalMessage(in: InMessage) {
             payout = minesCashout(sess.stake, ex.safeCount, ex2.mineCount);
         } else if (sess.game == GAME_HILO && ex2.hiloHits > 0) {
             payout = hiloCashout(sess.stake, ex2.hiloMultScaled);
+        }
+        // A zero-payout close forfeits the wager. That is only fair if
+        // the player could have acted: while paused, chainless, or
+        // link-starved, reveal-needing actions refuse, so forfeiting
+        // would punish the player for house/keeper downtime. Positive
+        // cash-out closes always go through.
+        if (payout == 0) {
+            assert (!chain.paused) throw E_PAUSED;
+            assert (chain.active && chain.revealsLeft > cnt.pendingCount)
+                throw E_NO_CHAIN;
         }
         cnt.reserved -= sess.reservedAmt;
         maps2.sessions.delete(player);
@@ -2551,17 +2724,19 @@ fun onInternalMessage(in: InMessage) {
     // maturity. No early unlock. Stake locks earn stakerPot share by
     // weighted amount; pilgrimage locks credit faith at start.
     if (op == 0x52495311 || op == 0x52495312) {       // Lock / Pilgrimage
+        assert (in.valueCoins >= MIN_OP_TON) throw E_TOO_LITTLE_TON;
         val amount = body.loadCoins();
         val days = body.loadUint(16);
         val isPilgrimage = op == 0x52495312;
-        assert (amount > 0) throw E_ZERO_AMOUNT;
+        // 1-raw-unit locks were free dict spam renting against house TON.
+        assert (amount >= MIN_STAKE) throw E_ZERO_AMOUNT;
         assert (weightX100ForDays(days) > 0) throw E_BAD_TERM;
         if (isPilgrimage) {
             assert (amount >= PILGRIMAGE_MIN) throw E_PILGRIMAGE_MIN;
         }
         val bal = vaultOfStorage(maps, sender);
         assert (bal >= amount) throw E_INSUFFICIENT_VAULT;
-        maps.vault.set(sender, bal - amount);
+        maps = setVault(maps, sender, bal - amount);
         v4c.lockedTotal += amount;
         v4c.lockNonce += 1;
         val lockId = v4c.lockNonce;
@@ -2571,6 +2746,7 @@ fun onInternalMessage(in: InMessage) {
         val headFound = maps2.lockHeads.get(sender);
         var head = headFound.isFound ? headFound.loadValue()
             : LockHead { head: 0, tail: 0, count: 0, totalLocked: 0 };
+        assert (head.count < MAX_LOCKS_PER_OWNER) throw E_TOO_MANY_LOCKS;
         maps2.locks.set(lockId, Lock {
             owner: sender,
             amount: amount,
@@ -2617,6 +2793,7 @@ fun onInternalMessage(in: InMessage) {
         return;
     }
     if (op == 0x52495313) {                           // Unlock
+        assert (in.valueCoins >= MIN_OP_TON) throw E_TOO_LITTLE_TON;
         val lockId = body.loadUint(64);
         val lockFound = maps2.locks.get(lockId);
         assert (lockFound.isFound) throw E_LOCK_NOT_FOUND;
@@ -2650,7 +2827,7 @@ fun onInternalMessage(in: InMessage) {
             maps2.lockHeads.set(sender, head);
         }
         v4c.lockedTotal -= lock.amount;
-        maps.vault.set(sender, vaultOfStorage(maps, sender) + lock.amount);
+        maps = setVault(maps, sender, vaultOfStorage(maps, sender) + lock.amount);
         if (lock.kind == 0) {
             val (maps2b, acct0) = settleStakeAcct(maps2, v4c, sender);
             maps2 = maps2b;
@@ -2665,6 +2842,7 @@ fun onInternalMessage(in: InMessage) {
         return;
     }
     if (op == 0x52495314) {                           // ClaimStakerRewards
+        assert (in.valueCoins >= MIN_OP_TON) throw E_TOO_LITTLE_TON;
         val (maps2b, acct0) = settleStakeAcct(maps2, v4c, sender);
         maps2 = maps2b;
         var acct = acct0;
@@ -2673,11 +2851,12 @@ fun onInternalMessage(in: InMessage) {
         acct.claimableStored = 0;
         maps2.stakeAccts.set(sender, acct);
         cnt.stakerPot -= amount;
-        maps.vault.set(sender, vaultOfStorage(maps, sender) + amount);
+        maps = setVault(maps, sender, vaultOfStorage(maps, sender) + amount);
         persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
         return;
     }
     if (op == 0x52495315) {                           // DistributeStakerPot
+        assert (in.valueCoins >= MIN_OP_TON) throw E_TOO_LITTLE_TON;
         assert (v4c.stakerUndistributed > 0 && v4c.totalWeighted > 0)
             throw E_NO_REWARDS;
         v4c.rewardPerWeight += v4c.stakerUndistributed * REWARD_SCALE
@@ -2689,12 +2868,13 @@ fun onInternalMessage(in: InMessage) {
 
     // ===== v4: Chapel — tithe + holy lottery =====
     if (op == 0x52495316) {                           // Tithe
+        assert (in.valueCoins >= MIN_OP_TON) throw E_TOO_LITTLE_TON;
         val paidScrolls = body.loadUint(64);
         assert (paidScrolls >= 5 && paidScrolls <= 1000000) throw E_BAD_MODE;
         val cost = paidScrolls * SCROLL_PRICE;
         val bal = vaultOfStorage(maps, sender);
         assert (bal >= cost) throw E_INSUFFICIENT_VAULT;
-        maps.vault.set(sender, bal - cost);
+        maps = setVault(maps, sender, bal - cost);
         chapel.lotteryPot += cost;
         val scrollFound = maps3.scrolls.get(sender);
         val have: int = scrollFound.isFound ? scrollFound.loadValue() : 0;
@@ -2706,16 +2886,22 @@ fun onInternalMessage(in: InMessage) {
         // No player seed in the draw: whoever knows the next link can
         // compute the winner for any entry size. Keeper wallet barred.
         assert (sender != s.keeper) throw E_KEEPER_CANNOT_PLAY;
+        assert (!chain.paused) throw E_PAUSED;
+        assert (in.valueCoins >= MIN_OP_TON) throw E_TOO_LITTLE_TON;
         val scrolls = body.loadUint(64);
         val mode = body.loadUint(8);
         assert (scrolls > 0) throw E_ZERO_AMOUNT;
         assert (mode <= 3) throw E_BAD_MODE;
         assert (chapel.lotteryState == 0) throw E_LOTTERY_CLOSED;
+        assert (chapel.lotteryEntryCount < LOTTERY_ENTRY_CAP)
+            throw E_TOO_MANY_ENTRIES;
+        assert (scrolls <= 0xFFFFFFFFFFFFFFFF - chapel.lotteryTotalScrolls)
+            throw E_BAD_MODE;
         if (mode == 0 || mode == 1) {
             val cost = scrolls * SCROLL_PRICE;
             val bal = vaultOfStorage(maps, sender);
             assert (bal >= cost) throw E_INSUFFICIENT_VAULT;
-            maps.vault.set(sender, bal - cost);
+            maps = setVault(maps, sender, bal - cost);
             if (mode == 0) {
                 chapel.lotteryPot += cost;      // paying fills the pot
             } else {
@@ -2725,55 +2911,54 @@ fun onInternalMessage(in: InMessage) {
             val faithFound = maps3.faith.get(sender);
             val have: int = faithFound.isFound ? faithFound.loadValue() : 0;
             assert (have >= scrolls) throw E_INSUFFICIENT_FAITH;
-            maps3.faith.set(sender, have - scrolls);
+            if (have == scrolls) { maps3.faith.delete(sender); }
+            else { maps3.faith.set(sender, have - scrolls); }
         } else {
             val scrollFound = maps3.scrolls.get(sender);
             val have: int = scrollFound.isFound ? scrollFound.loadValue() : 0;
             assert (have >= scrolls) throw E_INSUFFICIENT_SCROLLS;
-            maps3.scrolls.set(sender, have - scrolls);
+            if (have == scrolls) { maps3.scrolls.delete(sender); }
+            else { maps3.scrolls.set(sender, have - scrolls); }
         }
-        // Merge into the player's entry for this round if present.
-        val entryOfFound = maps3.lotteryEntryOf.get(sender);
-        var merged = false;
-        if (entryOfFound.isFound) {
-            val existingId = entryOfFound.loadValue();
-            val existingFound = maps3.lotteryEntries.get(existingId);
-            if (existingFound.isFound) {
-                var existing = existingFound.loadValue();
-                if (existing.round == chapel.lotteryRound) {
-                    existing.scrolls += scrolls;
-                    maps3.lotteryEntries.set(existingId, existing);
-                    merged = true;
-                }
-            }
-        }
-        if (!merged) {
-            assert (chapel.lotteryEntryCount < LOTTERY_ENTRY_CAP)
-                throw E_TOO_MANY_ENTRIES;
-            chapel.lotteryEntryNonce += 1;
-            val entryId = chapel.lotteryEntryNonce;
-            maps3.lotteryEntries.set(entryId, LotteryEntry {
-                player: sender,
-                round: chapel.lotteryRound,
-                scrolls: scrolls,
-                prev: chapel.lotteryTail,
-                next: 0,
-            });
-            if (chapel.lotteryTail != 0) {
-                val tailFound = maps3.lotteryEntries.get(chapel.lotteryTail);
-                if (tailFound.isFound) {
-                    var tailEntry = tailFound.loadValue();
-                    tailEntry.next = entryId;
-                    maps3.lotteryEntries.set(chapel.lotteryTail, tailEntry);
-                }
-            } else {
-                chapel.lotteryHead = entryId;
-            }
-            chapel.lotteryTail = entryId;
-            chapel.lotteryEntryCount += 1;
-            maps3.lotteryEntryOf.set(sender, entryId);
-        }
+        // Entries no longer merge: each enter is its own entry with a
+        // prefix total (cumScrolls) so the draw binary-searches instead
+        // of scanning. The cap is entries per round (not distinct
+        // players). Per-player round total lives in lotteryEntryOf.
+        chapel.lotteryEntryNonce += 1;
+        val entryId = chapel.lotteryEntryNonce;
         chapel.lotteryTotalScrolls += scrolls;
+        maps3.lotteryEntries.set(entryId, LotteryEntry {
+            player: sender,
+            round: chapel.lotteryRound,
+            scrolls: scrolls,
+            prev: chapel.lotteryTail,
+            next: 0,
+            cumScrolls: chapel.lotteryTotalScrolls,
+        });
+        if (chapel.lotteryTail != 0) {
+            val tailFound = maps3.lotteryEntries.get(chapel.lotteryTail);
+            if (tailFound.isFound) {
+                var tailEntry = tailFound.loadValue();
+                tailEntry.next = entryId;
+                maps3.lotteryEntries.set(chapel.lotteryTail, tailEntry);
+            }
+        } else {
+            chapel.lotteryHead = entryId;
+        }
+        chapel.lotteryTail = entryId;
+        chapel.lotteryEntryCount += 1;
+        val mineFound = maps3.lotteryEntryOf.get(sender);
+        var myScrolls = scrolls;
+        if (mineFound.isFound) {
+            val mine = mineFound.loadValue();
+            if (mine.round == chapel.lotteryRound) {
+                myScrolls += mine.scrolls;
+            }
+        }
+        maps3.lotteryEntryOf.set(sender, LotteryMine {
+            entryId: entryId, round: chapel.lotteryRound,
+            scrolls: myScrolls,
+        });
         persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
         return;
     }
@@ -2781,6 +2966,7 @@ fun onInternalMessage(in: InMessage) {
         // Owner only (not keeper): the keeper knows the draw link, so a
         // compromised keeper must not choose the close moment / total.
         assert (sender == s.owner) throw E_NOT_OWNER;
+        assert (!chain.paused) throw E_PAUSED;
         assert (cnt.pendingCount < MAX_PENDING) throw E_QUEUE_FULL;
         assert (in.valueCoins >= MIN_PLAY_TON) throw E_TOO_LITTLE_TON;
         assert (chapel.lotteryState == 0) throw E_LOTTERY_CLOSED;
@@ -2789,10 +2975,33 @@ fun onInternalMessage(in: InMessage) {
             throw E_NO_CHAIN;
         chapel.lotteryState = 1;
         chapel.lotteryCloseTime = blockchain.now();
-        val (cntQ, mapsQ, queryId) = enqueuePending(cnt, maps, chain, sender,
+        val (cntQ, mapsQ, chainQ, queryId) = enqueuePending(cnt, maps, chain, sender,
             0, 0, 0, 0, 0, in.valueCoins, 0, KIND_LOTTERY, 0, 0, 0);
         cnt = cntQ;
         maps = mapsQ;
+        chain = chainQ;
+        persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
+        return;
+    }
+
+    if (op == 0x5249531B) {                           // CleanupLottery
+        // Delete old-round lottery entries in batches so the entries
+        // dict does not rent against house TON forever. Current-round
+        // entries are never touched. Caller pays the attach.
+        assert (in.valueCoins >= MIN_OP_TON) throw E_TOO_LITTLE_TON;
+        val fromId = body.loadUint(64);
+        val count = body.loadUint(16);
+        assert (count > 0 && count <= 128) throw E_BAD_MODE;
+        var id = fromId;
+        var left = count;
+        while (left > 0) {
+            val ef = maps3.lotteryEntries.get(id);
+            if (ef.isFound && ef.loadValue().round < chapel.lotteryRound) {
+                maps3.lotteryEntries.delete(id);
+            }
+            id += 1;
+            left -= 1;
+        }
         persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
         return;
     }
@@ -2801,9 +3010,50 @@ fun onInternalMessage(in: InMessage) {
 }
 
 fun onBouncedMessage(in: InMessageBounced) {
-    // Jetton withdraw/burn bounces are NOT auto-recredited (see README
-    // known limits): the house must keep enough TON float that outbound
-    // jetton transfers do not bounce, and reconcile manually if one does.
+    // Outbound jetton transfers use rich bounce: the original body
+    // (amount, destination, kind in queryId's top byte) comes back, so
+    // a rejected transfer recredits exactly what was debited. Only a
+    // bounce from the house jetton wallet is honoured; a bounced flag
+    // cannot be forged by a normal message. Anything unparseable is
+    // ignored (never throw here: the TON already came back).
+    var s = lazy HouseStorage.load();
+    var cfg = s.config.load();
+    if (!cfg.walletSet || in.senderAddress != cfg.houseJettonWallet) {
+        return;
+    }
+    var body = in.bouncedBody;
+    if (body.remainingBitsCount() < 32) { return; }
+    if (body.loadUint(32) != 0xfffffffe) { return; } // rich bounce only
+    if (body.remainingRefsCount() < 1) { return; }
+    var orig = body.loadRef().beginParse();
+    if (orig.remainingBitsCount() < 96) { return; }
+    if (orig.loadUint(32) != 0x0f8a7ea5) { return; } // jetton transfer
+    val queryId = orig.loadUint(64);
+    val kind = queryId >> 56;
+    val amount = orig.loadCoins();
+    val dest = orig.loadAddress();
+    if (amount == 0) { return; }
+    var cnt = s.counters.load();
+    var maps = s.maps.load();
+    var chain = s.chain.load();
+    var v4 = chain.v4.load();
+    var v4c = v4.counters.load();
+    var chapel = v4.chapel.load();
+    var maps2 = v4.maps2.load();
+    var maps3 = v4.maps3.load();
+    if (kind == OUT_VAULT) {
+        maps = setVault(maps, dest, vaultOfStorage(maps, dest) + amount);
+    } else if (kind == OUT_BANK) {
+        cnt.bank += amount;
+    } else if (kind == OUT_DEAD) {
+        cnt.deadPending += amount;
+        cnt.burned = cnt.burned >= amount ? cnt.burned - amount : 0;
+    } else if (kind == OUT_BUYBACK) {
+        cnt.buybackBalance += amount;
+    } else {
+        return;
+    }
+    persist(s, cfg, cnt, maps, chain, v4c, chapel, maps2, maps3);
 }
 
 // ===== Getters =====
@@ -2818,15 +3068,18 @@ get fun revealsLeft(): uint32 {
 get fun nextChainSet(): bool {
     return HouseStorage.load().chain.load().nextSet;
 }
+get fun paused(): bool {
+    return HouseStorage.load().chain.load().paused;
+}
 // (active, commitment, revealsLeft, totalReveals,
 //  nextSet, nextCommitment, nextReveals, pendingCount, headNonce)
-get fun chainData(): (bool, uint256, uint32, uint32, bool, uint256, uint32, uint32, uint64) {
+get fun chainData(): (bool, uint256, uint32, uint32, bool, uint256, uint32, uint32, uint64, bool) {
     val s = HouseStorage.load();
     val chain = s.chain.load();
     val cnt = s.counters.load();
     return (chain.active, chain.commitment, chain.revealsLeft,
         chain.totalReveals, chain.nextSet, chain.nextCommitment,
-        chain.nextReveals, cnt.pendingCount, cnt.headNonce);
+        chain.nextReveals, cnt.pendingCount, cnt.headNonce, chain.paused);
 }
 get fun token(): (bool, address?) {
     val cfg = HouseStorage.load().config.load();
@@ -2848,6 +3101,7 @@ get fun stakerPot(): coins { return HouseStorage.load().counters.load().stakerPo
 get fun buybackBalance(): coins { return HouseStorage.load().counters.load().buybackBalance; }
 get fun reserved(): coins { return HouseStorage.load().counters.load().reserved; }
 get fun pendingCount(): uint32 { return HouseStorage.load().counters.load().pendingCount; }
+get fun refundOwed(): coins { return HouseStorage.load().chain.load().refundOwed; }
 get fun vaultOf(who: address): coins {
     return vaultOfStorage(HouseStorage.load().maps.load(), who);
 }
@@ -2899,7 +3153,7 @@ get fun lastOf(who: address): (bool, uint64, uint256, uint256, uint256, uint8, u
 //  24 lockedTotal:coins        28 lotteryRound:uint64
 //  25 totalWeighted:coins      29 lotteryState:uint8 (0 open, 1 draw queued)
 //  26 stakerUndistributed:coins 30 lotteryTotalScrolls:uint64
-get fun houseData(): (address, address, bool, address?, bool, address?, bool, address?, coins, coins, uint64, coins, coins, coins, coins, bool, uint256, uint32, bool, uint256, uint32, uint32, uint64, uint32, coins, coins, coins, coins, uint64, uint8, uint64) {
+get fun houseData(): (address, address, bool, address?, bool, address?, bool, address?, coins, coins, uint64, coins, coins, coins, coins, bool, uint256, uint32, bool, uint256, uint32, uint32, uint64, uint32, coins, coins, coins, coins, uint64, uint8, uint64, bool) {
     val s = HouseStorage.load();
     val cfg = s.config.load();
     val cnt = s.counters.load();
@@ -2918,7 +3172,7 @@ get fun houseData(): (address, address, bool, address?, bool, address?, bool, ad
         cnt.pendingCount, cnt.headNonce,
         v4c.sessionCount, v4c.lockedTotal, v4c.totalWeighted,
         v4c.stakerUndistributed, chapel.lotteryPot, chapel.lotteryRound,
-        chapel.lotteryState, chapel.lotteryTotalScrolls);
+        chapel.lotteryState, chapel.lotteryTotalScrolls, chain.paused);
 }
 
 // ===== v4 getters =====
@@ -3039,10 +3293,7 @@ get fun lotteryEntryOf(who: address): (bool, uint64, uint64) {
     val (v4c, chapel, maps2, maps3) = loadV4Parts();
     val r = maps3.lotteryEntryOf.get(who);
     if (!r.isFound) { return (false, 0, 0); }
-    val entryId = r.loadValue();
-    val er = maps3.lotteryEntries.get(entryId);
-    if (!er.isFound) { return (false, 0, 0); }
-    val entry = er.loadValue();
-    if (entry.round != chapel.lotteryRound) { return (false, 0, 0); }
-    return (true, entryId, entry.scrolls);
+    val mine = r.loadValue();
+    if (mine.round != chapel.lotteryRound) { return (false, 0, 0); }
+    return (true, mine.entryId, mine.scrolls);
 }

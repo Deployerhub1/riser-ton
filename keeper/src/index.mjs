@@ -18,6 +18,9 @@ import { log } from './log.mjs';
 async function main() {
   const config = loadConfig();
   const client = createClient(config);
+  const verifyClient = config.verifyRpcEndpoint
+    ? createClient(config, config.verifyRpcEndpoint)
+    : null;
 
   let wallet = null;
   if (config.mnemonic) {
@@ -30,6 +33,7 @@ async function main() {
     house: config.houseAddress,
     keeperWallet: wallet ? friendlyAddress(wallet.address, config.network) : null,
     rpcEndpoint: config.rpcEndpoint,
+    verifyRpcEndpoint: config.verifyRpcEndpoint,
     chainFile: config.chainFile,
     chainLength: config.chainLength,
     rotateBelow: config.rotateBelow,
@@ -43,13 +47,13 @@ async function main() {
     hashDefinition: HASH_DEFINITION,
   });
   if (config.dryRun) {
-    log.warn('DRY RUN: actions are printed, nothing is sent. Generated chain is still persisted (encrypted) so a real run commits the same chain.');
+    log.warn('DRY RUN: actions are printed, nothing is sent. Generated chain is still persisted (encrypted) so the owner can commit that same chain.');
   }
   if (!wallet) {
     log.warn('no KEEPER_MNEMONIC set (dry-run only): keeper wallet address unknown');
   }
 
-  const keeper = new Keeper(config, { client, wallet });
+  const keeper = new Keeper(config, { client, wallet, verifyClient });
 
   const server = createServer((req, res) => {
     if (req.url === '/health' && req.method === 'GET') {

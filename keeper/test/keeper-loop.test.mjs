@@ -49,6 +49,7 @@ class FakeHouse {
       stake: BigInt(opts.stake ?? 1_000_000_000),
       maxPayout: BigInt(opts.maxPayout ?? 2_000_000_000),
       deadline: BigInt(opts.deadline ?? Math.floor(Date.now() / 1000) + 600),
+      linkIndex: (this.totalReveals - this.revealsLeft) + this.pending.size,
     });
     return this.nonce;
   }
@@ -85,6 +86,7 @@ class FakeHouse {
             { type: 'int', value: BigInt(this.nextReveals) },
             { type: 'int', value: BigInt(this.pending.size) },
             { type: 'int', value: head },
+            { type: 'int', value: 0n }, // paused
           ]),
         };
       }
@@ -109,7 +111,7 @@ class FakeHouse {
           b.writeNumber(12345n); // playerSeed
           b.writeNumber(5_000_000n); // attached
           b.writeNumber(e.maxPayout);
-          b.writeNumber(0n); // linkIndex
+          b.writeNumber(BigInt(e.linkIndex)); // linkIndex
           b.writeNumber(BigInt(e.kind));
           b.writeNumber(e.sessionId);
           b.writeNumber(BigInt(e.action));
@@ -121,6 +123,23 @@ class FakeHouse {
     }
   }
   async getBalance() { return 1_000_000_000n; }
+  // Simulate the OWNER committing the keeper's prepared chain (keeper
+  // itself can no longer commit — owner-only on-chain).
+  ownerCommit(health) {
+    const commitment = BigInt('0x' + health.preparedCommitment);
+    const reveals = health.preparedReveals;
+    this.sends.push({ op: 'owner-commit', reveals });
+    if ((!this.active || this.revealsLeft === 0) && this.pending.size === 0) {
+      this.commitment = commitment;
+      this.revealsLeft = reveals;
+      this.totalReveals = reveals;
+      this.active = true;
+    } else if (!this.nextSet) {
+      this.nextCommitment = commitment;
+      this.nextReveals = reveals;
+      this.nextSet = true;
+    }
+  }
   applySend(body, value) {
     const s = body.beginParse();
     const op = s.loadUint(32);
@@ -138,6 +157,12 @@ class FakeHouse {
         this.nextReveals = reveals;
         this.nextSet = true;
       } // else E_NEXT_CHAIN_SET: rejected, no state change
+      return;
+    }
+    if (op === OP.TimeoutSettle) {
+      const nonce = s.loadUintBig(64);
+      this.sends.push({ op: 'timeout', nonce, value });
+      this.pending.delete(nonce); // link NOT consumed
       return;
     }
     if (op === OP.Reveal) {
@@ -198,16 +223,30 @@ function makeKeeper(house, chainFile, overrides = {}) {
   return new Keeper(config, { client: house, wallet });
 }
 
+async function boot(house, keeper) {
+  const h = await keeper.runOnce();
+  if (h.needsOwnerCommit) {
+    house.ownerCommit(h);
+    return keeper.runOnce();
+  }
+  return h;
+}
+
 function tmpChainFile() {
   return join(mkdtempSync(join(tmpdir(), 'keeper-loop-')), 'chain.enc.json');
 }
 
-test('boot: generates + commits chain; pending game gets revealed and settled', async () => {
+test('boot: prepares chain for owner commit (keeper never commits); pending game revealed', async () => {
   const house = new FakeHouse();
   const keeper = makeKeeper(house, tmpChainFile());
 
   let health = await keeper.runOnce();
-  assert.equal(house.sends[0].op, 'commit');
+  assert.equal(house.sends.length, 0); // keeper sends no CommitChain
+  assert.equal(health.needsOwnerCommit, true);
+  assert.ok(health.preparedCommitment);
+  assert.equal(health.ok, false); // alert until owner commits
+  house.ownerCommit(health);
+  health = await keeper.runOnce();
   assert.equal(house.revealsLeft, 20);
   assert.equal(health.revealsLeft, 20);
   assert.equal(health.ok, true);
@@ -224,7 +263,7 @@ test('boot: generates + commits chain; pending game gets revealed and settled', 
 test('FIFO: multiple pending games settle oldest-first, one link each', async () => {
   const house = new FakeHouse();
   const keeper = makeKeeper(house, tmpChainFile());
-  await keeper.runOnce(); // commit
+  await boot(house, keeper);
   house.play(); house.play(); house.play();
   const health = await keeper.runOnce();
   assert.equal(house.pending.size, 0);
@@ -240,7 +279,7 @@ test('restart recovery: new process finds position from on-chain commitment', as
   const house = new FakeHouse();
   const file = tmpChainFile();
   const first = makeKeeper(house, file);
-  await first.runOnce();
+  await boot(house, first);
   house.play(); house.play();
   await first.runOnce();
   assert.equal(house.revealsLeft, 18);
@@ -253,13 +292,13 @@ test('restart recovery: new process finds position from on-chain commitment', as
   assert.equal(house.revealsLeft, 17);
   assert.equal(health.revealsLeft, 17);
   // No spurious re-commit on restart.
-  assert.equal(house.sends.filter((s) => s.op === 'commit').length, 1);
+  assert.equal(house.sends.filter((s) => s.op === 'owner-commit').length, 1);
 });
 
 test('timeout-settle race (session step): link not consumed, reused for the next entry', async () => {
   const house = new FakeHouse();
   const keeper = makeKeeper(house, tmpChainFile());
-  await keeper.runOnce();
+  await boot(house, keeper);
   house.sessionStep(); // session timeout pays reserved max on-chain, entry gone
   house.reclaimRaceOnce = true;
   await keeper.runOnce(); // reveal times out, game gone, link kept
@@ -275,12 +314,15 @@ test('timeout-settle race (session step): link not consumed, reused for the next
 test('rotation: low reveals commits next chain (queued), activates at exhaustion', async () => {
   const house = new FakeHouse();
   const keeper = makeKeeper(house, tmpChainFile());
-  await keeper.runOnce(); // commit 20, active
+  await boot(house, keeper);
   for (let i = 0; i < 16; i++) house.play();
   await keeper.runOnce(); // settle 16 -> 4 left (< rotateBelow 5)
   assert.equal(house.revealsLeft, 4);
-  let health = await keeper.runOnce(); // generate + commit next: queued, active untouched
-  assert.equal(house.sends.filter((s) => s.op === 'commit').length, 2);
+  let health = await keeper.runOnce(); // prepared next; owner commits it (queued)
+  assert.equal(health.needsOwnerCommit, true);
+  house.ownerCommit(health);
+  health = await keeper.runOnce();
+  assert.equal(house.sends.filter((s) => s.op === 'owner-commit').length, 2);
   assert.equal(house.nextSet, true);
   assert.equal(health.nextChainQueued, true);
   assert.equal(health.unknownNextChain, false);
@@ -305,11 +347,11 @@ test('dry-run: sends nothing, but persists the prepared chain', async () => {
   assert.equal(house.sends.length, 0);
   assert.equal(house.commitment, 0n);
   assert.equal(health.dryRun, true);
-  // Chain was generated + persisted: a real keeper on the same file commits
-  // that same chain (no regeneration) and settles games with it.
+  // Chain was generated + persisted: a real keeper on the same file offers
+  // that same chain for owner commit (no regeneration) and settles with it.
   const real = makeKeeper(house, file);
-  await real.runOnce();
-  assert.equal(house.sends.filter((s) => s.op === 'commit').length, 1);
+  await boot(house, real);
+  assert.equal(house.sends.filter((s) => s.op === 'owner-commit').length, 1);
   assert.equal(house.active, true);
   house.play();
   await real.runOnce();
@@ -320,7 +362,7 @@ test('dry-run: sends nothing, but persists the prepared chain', async () => {
 test('RPC rate-limit (429) aborts the cycle instead of degrading to local mode', async () => {
   const house = new FakeHouse();
   const keeper = makeKeeper(house, tmpChainFile());
-  await keeper.runOnce(); // commit
+  await boot(house, keeper);
   house.play();
   const original = house.runMethodWithError.bind(house);
   house.runMethodWithError = async () => {
@@ -349,7 +391,7 @@ test('unknown on-chain chain: keeper refuses to overwrite or reveal', async () =
 test('mixed FIFO: session/single/lottery/session settle oldest-first, one link each', async () => {
   const house = new FakeHouse();
   const keeper = makeKeeper(house, tmpChainFile());
-  await keeper.runOnce(); // commit 20
+  await boot(house, keeper);
   house.sessionStep({ sessionId: 11, action: 0 }); // deal step, nonce 1
   house.play(); // single round, nonce 2
   house.lotteryDraw(); // lottery draw, nonce 3
@@ -409,7 +451,7 @@ test('health: lottery head is reported as kind 2 with its deadline', async () =>
 test('unknown pending kind: counted as unknown, still revealed FIFO', async () => {
   const house = new FakeHouse();
   const keeper = makeKeeper(house, tmpChainFile());
-  await keeper.runOnce(); // commit
+  await boot(house, keeper);
   house.play({ kind: 7 }); // future kind the keeper does not know
   house.play();
   const health = await keeper.runOnce();
@@ -424,29 +466,29 @@ test('unknown pending kind: counted as unknown, still revealed FIFO', async () =
 test('attach: every keeper send carries >= 0.02 TON (default and floor config)', async () => {
   const house = new FakeHouse();
   const keeper = makeKeeper(house, tmpChainFile());
-  await keeper.runOnce(); // commit
+  await boot(house, keeper);
   house.sessionStep();
   house.lotteryDraw();
   await keeper.runOnce(); // reveals
-  assert.ok(house.sends.length >= 3);
-  for (const send of house.sends) {
+  assert.ok(house.sends.length >= 2);
+  for (const send of house.sends.filter((x) => x.value !== undefined)) {
     assert.ok(send.value >= 20_000_000n, `${send.op} attached ${send.value} < 0.02 TON`);
   }
 
   // Exactly at the floor is accepted and sent as exactly 0.02 TON.
   const house2 = new FakeHouse();
   const floorKeeper = makeKeeper(house2, tmpChainFile(), { msgValueTon: 0.02 });
-  await floorKeeper.runOnce();
+  await boot(house2, floorKeeper);
   house2.play();
   await floorKeeper.runOnce();
-  assert.ok(house2.sends.length >= 2);
-  for (const send of house2.sends) assert.equal(send.value, 20_000_000n);
+  assert.ok(house2.sends.length >= 1);
+  for (const send of house2.sends.filter((x) => x.value !== undefined)) assert.equal(send.value, 20_000_000n);
 });
 
 test('enumeration skips settled gaps (non-head timeout) and counts kinds correctly', async () => {
   const house = new FakeHouse();
   const keeper = makeKeeper(house, tmpChainFile());
-  await keeper.runOnce(); // commit
+  await boot(house, keeper);
   house.play(); // 1 single
   house.sessionStep(); // 2 session — will timeout-settle out of order
   house.lotteryDraw(); // 3 lottery
@@ -462,38 +504,107 @@ test('enumeration skips settled gaps (non-head timeout) and counts kinds correct
   assert.equal(health.pendingByKindComplete, true);
 });
 
-test('latency: one reveal = sync + send + one confirm read, no pendingOf/seqno RPC', async () => {
+test('latency: one reveal = sync + verify reads + send + one confirm read', async () => {
   const house = new FakeHouse();
   const keeper = makeKeeper(house, tmpChainFile());
-  await keeper.runOnce(); // commit (seqno fetched once here)
+  await boot(house, keeper);
   house.calls = {};
   house.seqnoCalls = 0;
   house.play();
   const health = await keeper.runOnce();
   assert.equal(house.pending.size, 0);
-  // chainData: 1 sync + 1 confirm. The confirm snapshot is reused, so
-  // no post-reveal sync; enumeration is deferred off the critical
-  // path and the queue is empty, so pendingOf is never called; the
-  // seqno comes from cache. Every one of those used to be an extra
-  // gated RPC (≥1.2s each on public tiers) around every reveal.
-  assert.equal(house.calls.chainData, 2);
-  assert.equal(house.calls.pendingOf ?? 0, 0);
+  // chainData: 1 sync + 1 pre-reveal verify + 1 confirm. The verify
+  // reads (fresh chainData + pendingOf) are the anti-leak gate: a reveal
+  // sent against a stale/fake head bounces and publishes the next link.
+  assert.equal(house.calls.chainData, 3);
+  assert.equal(house.calls.pendingOf ?? 0, 1);
   assert.equal(house.calls.chainCommitment ?? 0, 0);
-  assert.equal(house.seqnoCalls, 0);
   assert.equal(health.hot, true);
   assert.equal(health.pendingSeen, 0);
 });
 
-test('latency: draining 3 pending = 1 sync + 3 confirm reads, no enumeration', async () => {
+test('latency: draining 3 pending = 1 sync + 3x(verify + confirm) reads', async () => {
   const house = new FakeHouse();
   const keeper = makeKeeper(house, tmpChainFile());
-  await keeper.runOnce(); // commit
+  await boot(house, keeper);
   house.calls = {};
   house.seqnoCalls = 0;
   house.play(); house.play(); house.play();
   await keeper.runOnce();
   assert.equal(house.pending.size, 0);
-  assert.equal(house.calls.chainData, 4);
-  assert.equal(house.calls.pendingOf ?? 0, 0);
-  assert.equal(house.seqnoCalls, 0);
+  assert.equal(house.calls.chainData, 7);
+  assert.equal(house.calls.pendingOf ?? 0, 3);
+});
+
+test('deadline margin: reveal held inside margin; past deadline keeper timeout-settles, link kept', async () => {
+  const house = new FakeHouse();
+  const keeper = makeKeeper(house, tmpChainFile());
+  await boot(house, keeper);
+  const now = Math.floor(Date.now() / 1000);
+  house.play({ deadline: now + 5 }); // inside 15s margin
+  await keeper.runOnce();
+  assert.equal(house.sends.filter((x) => x.op === 'reveal').length, 0);
+  assert.equal(house.pending.size, 1);
+  // Move past deadline: keeper timeout-settles instead of racing a reveal
+  // (a bounced reveal would leak the link for the next entry).
+  house.pending.get(1n).deadline = BigInt(now - 1);
+  await keeper.runOnce();
+  assert.equal(house.sends.filter((x) => x.op === 'reveal').length, 0);
+  assert.equal(house.sends.filter((x) => x.op === 'timeout').length, 1);
+  assert.equal(house.pending.size, 0);
+  assert.equal(house.revealsLeft, 20); // link not consumed
+  house.play();
+  await keeper.runOnce();
+  assert.equal(house.pending.size, 0);
+  assert.equal(house.revealsLeft, 19); // same link settles next entry
+});
+
+test('fake head from RPC: keeper refuses to reveal against a moved head', async () => {
+  const house = new FakeHouse();
+  const keeper = makeKeeper(house, tmpChainFile());
+  await boot(house, keeper);
+  house.play();
+  // RPC starts lying about headNonce after the sync read: wrap chainData
+  // so the pre-reveal verify sees a different head than sync did.
+  const orig = house.runMethodWithError.bind(house);
+  let chainDataCalls = 0;
+  house.runMethodWithError = async (addr, name, stack) => {
+    const res = await orig(addr, name, stack);
+    if (name === 'chainData') {
+      chainDataCalls += 1;
+      if (chainDataCalls >= 2) {
+        // rebuild stack with headNonce = 999
+        const items = [];
+        // read original 10 fields via a fresh call is complex; instead
+        // signal disagreement by returning pendingCount 0 shape:
+        return { exit_code: 0, stack: new TupleReader([
+          { type: 'int', value: -1n },
+          { type: 'int', value: house.commitment },
+          { type: 'int', value: BigInt(house.revealsLeft) },
+          { type: 'int', value: BigInt(house.totalReveals) },
+          { type: 'int', value: 0n },
+          { type: 'int', value: 0n },
+          { type: 'int', value: 0n },
+          { type: 'int', value: 1n },
+          { type: 'int', value: 999n },
+          { type: 'int', value: 0n },
+        ]) };
+      }
+    }
+    return res;
+  };
+  await keeper.runOnce();
+  assert.equal(house.sends.filter((x) => x.op === 'reveal').length, 0);
+  assert.equal(house.pending.size, 1);
+});
+
+test('state binding: chain file refuses a different house address', async () => {
+  const house = new FakeHouse();
+  const file = tmpChainFile();
+  const keeper = makeKeeper(house, file);
+  await boot(house, keeper);
+  assert.throws(
+    () => makeKeeper(house, file, { houseAddress: '0:' + '11'.repeat(32) }),
+    /bound to a different HOUSE_ADDRESS/,
+  );
 });
