@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { Address, beginCell, Dictionary, type Cell } from "@ton/core";
-import { readAccount, runGetter, stackAddresses, stackInts, type StackValue } from "@/lib/reads";
+import { readAccount, runGetter, stackAddresses, stackInts, type GetterOptions, type StackValue } from "@/lib/reads";
 import type { useTonConnectUI } from "@tonconnect/ui-react";
 import {
   ACTION,
@@ -271,8 +271,13 @@ function failText(error: unknown) {
 /* Reading the house                                                   */
 /* ------------------------------------------------------------------ */
 
-async function readInt(address: Address, method: string, args: (Address | bigint)[] = []) {
-  const ints = stackInts(await runGetter(address, method, args));
+async function readInt(
+  address: Address,
+  method: string,
+  args: (Address | bigint)[] = [],
+  opts: GetterOptions = {},
+) {
+  const ints = stackInts(await runGetter(address, method, args, opts));
   if (!ints.length) throw new Error(`The house did not answer ${method}.`);
   return ints[0];
 }
@@ -381,11 +386,11 @@ async function jettonBalance(wallet: string): Promise<bigint> {
  * Beta and reveal are 0 on a timeout payout. Payout is in the
  * smallest RISER units.
  */
-export async function readLast(account: string): Promise<LastRound | null> {
+export async function readLast(account: string, opts: GetterOptions = {}): Promise<LastRound | null> {
   const house = houseAddress();
   const player = parseAddress(account);
   if (!house || !player) return null;
-  const ints = stackInts(await runGetter(house, "lastOf", [player]));
+  const ints = stackInts(await runGetter(house, "lastOf", [player], opts));
   if (ints.length < 11 || ints[0] === 0n) return null;
   return {
     queryId: ints[1],
@@ -421,10 +426,10 @@ export type PendingRead = {
  * answers exactly: (found, player, stake, game, choice, deadline,
  * playerSeed, attached, maxPayout, linkIndex) — `pendingOf`.
  */
-export async function readPending(queryId: bigint): Promise<PendingRead | null> {
+export async function readPending(queryId: bigint, opts: GetterOptions = {}): Promise<PendingRead | null> {
   const house = houseAddress();
   if (!house) return null;
-  const stack = await runGetter(house, "pendingOf", [queryId]);
+  const stack = await runGetter(house, "pendingOf", [queryId], opts);
   const ints = stackInts(stack);
   if (ints.length < 9 || ints[0] === 0n) return null;
   const player = stackAddresses(stack)[0];
@@ -444,8 +449,8 @@ export async function readPending(queryId: bigint): Promise<PendingRead | null> 
 }
 
 /** The fairness chain head right now, hex, or null when none is committed. */
-export async function readChainCommitment(house: Address): Promise<string | null> {
-  const ints = stackInts(await runGetter(house, "chainCommitment"));
+export async function readChainCommitment(house: Address, opts: GetterOptions = {}): Promise<string | null> {
+  const ints = stackInts(await runGetter(house, "chainCommitment", [], opts));
   const value = ints.length ? ints[ints.length - 1] : 0n;
   return value === 0n ? null : uint256Hex(value);
 }
@@ -463,11 +468,11 @@ async function readKeeper(house: Address): Promise<string | null> {
 }
 
 /** The player's active session, or null. sessionOf stack order is exact (opcodes.ts). */
-export async function readSession(account: string): Promise<SessionState | null> {
+export async function readSession(account: string, opts: GetterOptions = {}): Promise<SessionState | null> {
   const house = houseAddress();
   const player = parseAddress(account);
   if (!house || !player) return null;
-  const ints = stackInts(await runGetter(house, "sessionOf", [player]));
+  const ints = stackInts(await runGetter(house, "sessionOf", [player], opts));
   if (ints.length < 21 || ints[0] === 0n) return null;
   const hex = (v: bigint) => (v === 0n ? null : uint256Hex(v));
   return {
@@ -1166,10 +1171,10 @@ export const useFloor = create<FloorState>((set, get) => ({
     // already polling and will show the settlement. Otherwise watch
     // briefly here so the claim still lands on screen.
     if (!sent || !account || get().pendingRound?.queryId === text) return;
-    for (let i = 0; i < 20; i += 1) {
-      await sleep(3000);
+    for (let i = 0; i < 40; i += 1) {
+      await sleep(1500);
       try {
-        const last = await readLast(account);
+        const last = await readLast(account, { fast: true });
         if (last && last.queryId === BigInt(text)) {
           const verification: RoundVerification = {
             queryId: text,
@@ -1191,7 +1196,7 @@ export const useFloor = create<FloorState>((set, get) => ({
               text: `Settled at the maximum. Payout ${formatUnits(last.payout)} RISER returned to your vault.`,
             },
           });
-          await get().refresh();
+          void get().refresh();
           return;
         }
       } catch {
@@ -1580,26 +1585,28 @@ export const useFloor = create<FloorState>((set, get) => ({
     // with the house reveal, so neither side can steer the result.
     const playerSeed = randomPlayerSeed();
 
-    let before: bigint | null = null;
-    try {
-      before = (await readLast(account))?.queryId ?? null;
-    } catch {
-      before = null;
-    }
-    // The chain head before this round: the reveal must hash back to
-    // exactly this, which is how the round is checked afterwards.
-    let commitmentBefore = get().chainCommitment;
-    try {
-      commitmentBefore = (await readChainCommitment(house)) ?? commitmentBefore;
-    } catch {
-      /* the last good read stands */
-    }
-    let nonceBefore: bigint | null = null;
-    try {
-      nonceBefore = await readInt(house, "nonce");
-    } catch {
-      nonceBefore = get().nonce != null ? BigInt(get().nonce as string) : null;
-    }
+    // Three independent reads before the wallet prompt — in parallel,
+    // fast mode, so Play opens the wallet promptly instead of after
+    // three sequential retrying reads. The chain head before this
+    // round: the reveal must hash back to exactly this, which is how
+    // the round is checked afterwards.
+    const [beforeRead, commitmentRead, nonceRead] = await Promise.allSettled([
+      readLast(account, { fast: true }),
+      readChainCommitment(house, { fast: true }),
+      readInt(house, "nonce", [], { fast: true }),
+    ]);
+    const before: bigint | null =
+      beforeRead.status === "fulfilled" ? (beforeRead.value?.queryId ?? null) : null;
+    const commitmentBefore =
+      commitmentRead.status === "fulfilled" && commitmentRead.value
+        ? commitmentRead.value
+        : get().chainCommitment;
+    const nonceBefore: bigint | null =
+      nonceRead.status === "fulfilled"
+        ? nonceRead.value
+        : get().nonce != null
+          ? BigInt(get().nonce as string)
+          : null;
 
     const cell = beginCell()
       .storeUint(OPCODES.Play, 32)
@@ -1637,48 +1644,83 @@ export const useFloor = create<FloorState>((set, get) => ({
     storeValue(PENDING_KEY, pending);
     set({
       pendingRound: pending,
-      notice: { tone: "pending", text: "Waiting for the house reveal…" },
+      notice: {
+        tone: "pending",
+        text: "Sent to TON. Waiting for the house reveal — usually under 10 seconds.",
+      },
     });
 
     // Poll for the settlement. The keeper normally reveals within
     // seconds; if the deadline passes with no reveal, the round can
     // be claimed at its maximum payout and this watcher keeps
     // listening a little past the deadline for that claim to land.
+    //
+    // Latency shape (this loop is what stops the rolling animation):
+    // first look after ~1.5s, then every ~1.2s while the round is
+    // young, backing off if it drags. Each look is parallel fast
+    // reads (commitment + lastOf + round-number discovery), never
+    // sequential retrying reads — the old loop slept 3s, then made
+    // 2–4 sequential reads with retry backoff, so a settled round
+    // could sit unseen for 5s+ while the table kept rolling.
     const watchUntil = sentAt + (REVEAL_TIMEOUT_SECONDS + 180) * 1000;
     // The commitment advances with every reveal ahead of this round,
     // so keep the latest one seen while waiting: the last value
     // before this round settles is the one its reveal must hash to.
     let latestCommitment = commitmentBefore;
+    let lastWalkAt = 0;
     while (Date.now() < watchUntil) {
-      await sleep(3000);
+      const elapsedMs = Date.now() - sentAt;
+      await sleep(elapsedMs < 1500 ? 1500 - elapsedMs : elapsedMs < 30000 ? 1200 : elapsedMs < 120000 ? 2500 : 5000);
       try {
-        const seen = await readChainCommitment(house).catch(() => null);
-        if (seen) latestCommitment = seen;
-        // Find our round number and its true deadline, once.
         const current = get().pendingRound;
+        const discoverId =
+          current && current.queryId == null && nonceBefore != null ? nonceBefore + 1n : null;
+        const [seen, last, discovered] = await Promise.all([
+          readChainCommitment(house, { fast: true }).catch(() => null),
+          readLast(account, { fast: true }).catch(() => null),
+          discoverId != null
+            ? readPending(discoverId, { fast: true }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        if (seen) latestCommitment = seen;
+        // Find our round number and its true deadline, once. Usually
+        // it is simply nonceBefore + 1 (checked above, in parallel).
+        // If that entry is someone else's, or ours still has not been
+        // found after 10s, walk the issued range like before.
         if (current && current.queryId == null && nonceBefore != null) {
-          const nonceNow = await readInt(house, "nonce").catch(() => nonceBefore);
-          for (let id = nonceBefore + 1n; id <= nonceNow && id <= nonceBefore + 10n; id += 1n) {
-            const found = await readPending(id).catch(() => null);
-            if (
-              found &&
-              (found.playerSeed === playerSeed ||
-                (found.playerSeed == null && sameAddress(found.player, account)))
-            ) {
-              const updated: PendingRound = {
-                ...current,
-                queryId: id.toString(),
-                deadline: found.deadline ?? current.deadline,
-                maxPayout: formatUnits(found.maxPayout),
-              };
-              storeValue(PENDING_KEY, updated);
-              set({ pendingRound: updated });
-              break;
+          const adopt = (id: bigint, found: NonNullable<typeof discovered>) => {
+            const updated: PendingRound = {
+              ...current,
+              queryId: id.toString(),
+              deadline: found.deadline ?? current.deadline,
+              maxPayout: formatUnits(found.maxPayout),
+            };
+            storeValue(PENDING_KEY, updated);
+            set({ pendingRound: updated });
+          };
+          const isOurs = (found: NonNullable<typeof discovered>) =>
+            found.playerSeed === playerSeed ||
+            (found.playerSeed == null && sameAddress(found.player, account));
+          if (discovered && discoverId != null && isOurs(discovered)) {
+            adopt(discoverId, discovered);
+          } else if (
+            (discovered != null || Date.now() - sentAt > 10000) &&
+            Date.now() - lastWalkAt > 5000
+          ) {
+            lastWalkAt = Date.now();
+            const nonceNow = await readInt(house, "nonce", [], { fast: true }).catch(
+              () => nonceBefore,
+            );
+            for (let id = nonceBefore + 1n; id <= nonceNow && id <= nonceBefore + 10n; id += 1n) {
+              if (id === discoverId) continue;
+              const found = await readPending(id, { fast: true }).catch(() => null);
+              if (found && isOurs(found)) {
+                adopt(id, found);
+                break;
+              }
             }
           }
         }
-
-        const last = await readLast(account);
         const ours =
           last != null &&
           (before == null || last.queryId !== before) &&
@@ -1717,7 +1759,6 @@ export const useFloor = create<FloorState>((set, get) => ({
           set({ pendingRound: null, lastVerification: verification });
           const payout = Number(formatUnits(last.payout));
           const shown = timedOut ? null : showFromBeta(table, mark, stake, picks, last.beta);
-          await get().refresh();
           set({
             notice: {
               tone: "ok",
@@ -1726,6 +1767,11 @@ export const useFloor = create<FloorState>((set, get) => ({
                 : `Settled on TON. Payout ${formatUnits(last.payout)} RISER returned to your vault.`,
             },
           });
+          // Return the result NOW so the table stops rolling and
+          // shows it. Balances refresh in the background — awaiting
+          // the full desk refresh (a dozen sequential reads) here
+          // kept the animation spinning seconds after settlement.
+          void get().refresh();
           if (shown) return applyChainPayout(shown, payout);
           return {
             stake,

@@ -219,3 +219,52 @@ test('pending kind names and timeout consequences', () => {
   assert.match(pendingTimeoutConsequence(2), /reopens the lottery/);
   assert.match(pendingTimeoutConsequence(7), /without consuming the link/);
 });
+
+test('config: latency defaults — 3s idle / 1.5s hot poll, 1.2s RPC gate, 1.2s confirm', () => {
+  const c = loadConfig({ ...goodEnv });
+  assert.equal(c.pollMs, 3000);
+  assert.equal(c.fastPollMs, 1500);
+  assert.equal(c.hotWindowMs, 180000);
+  assert.equal(c.confirmPollMs, 1200);
+  assert.equal(c.rpcMinIntervalMs, 1200); // public tier, no key
+});
+
+test('config: toncenter API key shrinks RPC gate; key on other endpoints does not', () => {
+  const keyed = loadConfig({ ...goodEnv, TONCENTER_API_KEY: 'test-key-not-a-secret' });
+  assert.equal(keyed.rpcMinIntervalMs, 250);
+  const other = loadConfig({
+    ...goodEnv,
+    TONCENTER_API_KEY: 'test-key-not-a-secret',
+    TON_RPC_ENDPOINT: 'https://ton-testnet.api.onfinality.io/public/jsonRPC',
+  });
+  assert.equal(other.rpcMinIntervalMs, 1200);
+  const explicit = loadConfig({ ...goodEnv, KEEPER_RPC_MIN_INTERVAL_MS: '900' });
+  assert.equal(explicit.rpcMinIntervalMs, 900);
+});
+
+test('sendToHouse caches seqno across sends and drops it on send error', async () => {
+  let seqnoCalls = 0;
+  let failNext = false;
+  const sentSeqnos = [];
+  const keeper = {
+    address: Address.parse(goodEnv.HOUSE_ADDRESS),
+    secretKey: Buffer.alloc(64),
+    opened: {
+      getSeqno: async () => { seqnoCalls += 1; return 7; },
+      sendTransfer: async ({ seqno }) => {
+        if (failNext) { failNext = false; throw new Error('sendBoc 429'); }
+        sentSeqnos.push(seqno);
+      },
+    },
+  };
+  const config = { houseAddress: goodEnv.HOUSE_ADDRESS, msgValueTon: 0.05 };
+  const body = buildRevealBody(1n, Buffer.alloc(32, 1));
+  await sendToHouse(null, keeper, config, body);
+  await sendToHouse(null, keeper, config, body);
+  assert.deepEqual(sentSeqnos, [7, 8]); // second send reused the cache
+  assert.equal(seqnoCalls, 1);
+  failNext = true;
+  await assert.rejects(() => sendToHouse(null, keeper, config, body), /429/);
+  await sendToHouse(null, keeper, config, body);
+  assert.equal(seqnoCalls, 2); // error invalidated the cache: re-read
+});

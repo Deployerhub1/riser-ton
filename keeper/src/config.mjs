@@ -95,6 +95,20 @@ export function loadConfig(env = process.env) {
     throw new Error('KEEPER_ROTATE_BELOW must be smaller than KEEPER_CHAIN_LENGTH');
   }
 
+  const rpcEndpoint = env.TON_RPC_ENDPOINT || TONCENTER[network];
+  const toncenterApiKey = env.TONCENTER_API_KEY || null;
+  // Public RPC tiers (toncenter/onfinality without a key) allow roughly
+  // 1 req/s per IP and Railway egress IPs are shared, so every keeper
+  // HTTP request is serialized behind a min-interval gate (ton.mjs).
+  // A toncenter API key raises that ceiling a lot, so with a key AND a
+  // toncenter endpoint the gate can safely shrink — that is the single
+  // biggest reveal-latency win available (see README "Reveal latency").
+  // A key pointed at some other public endpoint proves nothing about
+  // that endpoint's limit, so the conservative gate stays there.
+  let rpcHost = '';
+  try { rpcHost = new URL(rpcEndpoint).hostname; } catch { /* keep conservative */ }
+  const keyedToncenter = !!toncenterApiKey && /(^|\.)toncenter\.com$/.test(rpcHost);
+
   return {
     dryRun,
     network,
@@ -102,15 +116,34 @@ export function loadConfig(env = process.env) {
     chainKey,
     mnemonic,
     chainFile: env.KEEPER_CHAIN_FILE || './data/keeper-chain.enc.json',
-    rpcEndpoint: env.TON_RPC_ENDPOINT || TONCENTER[network],
-    toncenterApiKey: env.TONCENTER_API_KEY || null,
+    rpcEndpoint,
+    toncenterApiKey,
+    // Idle poll period. One chainData read per cycle, so 3s idle is
+    // ~20 req/min — far under the public-tier ceiling. (The live
+    // service ran 10s here, which alone added up to 10s before a
+    // reveal was even sent.)
     pollMs: intEnv(env, 'KEEPER_POLL_MS', 3000, { min: 500, max: 60000 }),
+    // Adaptive fast poll: for hotWindowMs after a cycle that saw a
+    // pending entry or sent/confirmed a reveal, poll at this period
+    // instead — a player who just played usually plays again, and
+    // their next round should not wait out the idle period.
+    fastPollMs: intEnv(env, 'KEEPER_FAST_POLL_MS', 1500, { min: 500, max: 60000 }),
+    hotWindowMs: intEnv(env, 'KEEPER_HOT_WINDOW_MS', 180000, { min: 0, max: 3600000 }),
+    rpcMinIntervalMs: intEnv(
+      env,
+      'KEEPER_RPC_MIN_INTERVAL_MS',
+      keyedToncenter ? 250 : 1200,
+      { min: 0, max: 10000 },
+    ),
     chainLength,
     rotateBelow,
     msgValueTon: floatEnv(env, 'KEEPER_MSG_VALUE_TON', 0.05, { min: MIN_MSG_VALUE_TON }),
     lowBalanceTon: floatEnv(env, 'KEEPER_LOW_BALANCE_TON', 0.2, { min: 0 }),
     confirmTimeoutMs: intEnv(env, 'KEEPER_CONFIRM_TIMEOUT_MS', 90000, { min: 5000 }),
-    confirmPollMs: intEnv(env, 'KEEPER_CONFIRM_POLL_MS', 1000, { min: 250, max: 10000 }),
+    // First confirm check happens ~1s after send, then at this period.
+    // The RPC gate still spaces the actual requests, so this cannot
+    // burst past the public-tier limit.
+    confirmPollMs: intEnv(env, 'KEEPER_CONFIRM_POLL_MS', 1200, { min: 250, max: 10000 }),
     commitRetryMs: intEnv(env, 'KEEPER_COMMIT_RETRY_MS', 120000, { min: 10000 }),
     port: intEnv(env, 'PORT', intEnv(env, 'KEEPER_PORT', 8080, { min: 1, max: 65535 }), {
       min: 1,

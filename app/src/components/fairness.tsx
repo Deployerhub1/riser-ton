@@ -159,6 +159,8 @@ export function PendingRoundBanner() {
   if (!pending) return null;
   const deadline = pending.deadline;
   const secondsLeft = deadline == null ? null : deadline - now;
+  const elapsedSeconds =
+    pending.sentAt != null ? Math.max(0, Math.floor(now - pending.sentAt / 1000)) : null;
   const timedOut = secondsLeft != null && secondsLeft <= 0;
 
   return (
@@ -193,7 +195,13 @@ export function PendingRoundBanner() {
       ) : (
         <p className="text-sm leading-relaxed text-muted">
           Waiting for the house reveal…
-          {pending.queryId ? ` Round #${pending.queryId}.` : ""}
+          {pending.queryId ? ` Round #${pending.queryId}.` : ""}{" "}
+          {elapsedSeconds != null
+            ? `${elapsedSeconds}s so far — usually under 10 seconds once your round is on TON.`
+            : "Usually under 10 seconds once your round is on TON."}
+          {elapsedSeconds != null && elapsedSeconds > 25
+            ? " This one is taking longer than usual; your stake and the maximum payout stay set aside in the house either way."
+            : ""}
           {secondsLeft != null
             ? ` If it has not revealed in ${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, "0")}, you can claim the maximum payout here.`
             : ""}

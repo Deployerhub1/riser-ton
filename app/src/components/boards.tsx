@@ -76,6 +76,7 @@ export function Board({ table }: { table: TableDef }) {
   const [flop, setFlop] = useState<Card[] | null>(null);
   const [note, setNote] = useState("");
   const [waiting, setWaiting] = useState(false);
+  const [waitingSince, setWaitingSince] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const [pendingDeadline, setPendingDeadline] = useState<number | null>(null);
@@ -146,35 +147,55 @@ export function Board({ table }: { table: TableDef }) {
 
   // Live hand: poll sessionOf while this table (or any session) is open,
   // so the deal, each reveal and the settlement land on screen by themselves.
+  // Adaptive: ~1.5s while a step is waiting for its reveal (phase 0),
+  // 3s otherwise, fast single-attempt reads, and the pending deadline
+  // is read once per step instead of on every poll — the old fixed 3s
+  // interval with two sequential retrying reads could leave a
+  // revealed step unseen for 5s+.
   useEffect(() => {
     if (!account || houseRead !== "live" || !sessionTable) return;
     void refreshV4();
-    const timer = window.setInterval(() => {
-      void (async () => {
-        try {
-          const fresh = await readSession(account);
-          const before = useFloor.getState().session;
-          useFloor.setState({ session: fresh });
-          if (fresh?.phase === 0 && fresh.pendingQueryId !== "0") {
-            const pending = await readPending(BigInt(fresh.pendingQueryId)).catch(() => null);
-            setPendingDeadline(pending?.deadline ?? null);
-          } else {
-            setPendingDeadline(null);
+    let cancelled = false;
+    let timer: number | undefined;
+    let deadlineFor: string | null = null;
+    const tick = async () => {
+      let delay = 3000;
+      try {
+        const fresh = await readSession(account, { fast: true });
+        const before = useFloor.getState().session;
+        useFloor.setState({ session: fresh });
+        if (fresh?.phase === 0 && fresh.pendingQueryId !== "0") {
+          delay = 1500;
+          if (deadlineFor !== fresh.pendingQueryId) {
+            deadlineFor = fresh.pendingQueryId;
+            const pending = await readPending(BigInt(fresh.pendingQueryId), { fast: true }).catch(
+              () => null,
+            );
+            if (!cancelled) setPendingDeadline(pending?.deadline ?? null);
+            if (!pending) deadlineFor = null; // retry next poll
           }
-          if (before && (!fresh || fresh.phase !== before.phase)) void refresh();
-        } catch {
-          /* one failed read changes nothing on the table */
+        } else {
+          deadlineFor = null;
+          if (!cancelled) setPendingDeadline(null);
         }
-      })();
-    }, 3000);
-    return () => window.clearInterval(timer);
+        if (before && (!fresh || fresh.phase !== before.phase)) void refresh();
+      } catch {
+        /* one failed read changes nothing on the table */
+      }
+      if (!cancelled) timer = window.setTimeout(() => void tick(), delay);
+    };
+    timer = window.setTimeout(() => void tick(), 800);
+    return () => {
+      cancelled = true;
+      if (timer) window.clearTimeout(timer);
+    };
   }, [account, houseRead, sessionTable, refresh, refreshV4]);
 
   useEffect(() => {
-    if (!mySession) return;
+    if (!mySession && !waiting) return;
     const timer = window.setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
     return () => window.clearInterval(timer);
-  }, [mySession]);
+  }, [mySession, waiting]);
 
   // A session that disappears has settled (or timed out / been closed):
   // read lastOf and show the final cards rebuilt from that step's beta.
@@ -294,9 +315,12 @@ export function Board({ table }: { table: TableDef }) {
       const chosenPicks = [...picks];
       if (chosenStake == null) return;
       setWaiting(true);
+      setWaitingSince(Date.now());
+      setNow(Math.floor(Date.now() / 1000));
       void (async () => {
         const settled = await playOnChain(table.id, chosenMark, chosenStake, chosenPicks);
         setWaiting(false);
+        setWaitingSince(null);
         if (settled) settle(settled);
         else {
           setPhase("idle");
@@ -612,12 +636,14 @@ export function Board({ table }: { table: TableDef }) {
   const dealing = phase === "dealing";
   const dice = show?.dice ?? (dealing && table.id === "dice" ? (([1 + (tick % 6), 1 + ((tick * 3) % 6)] as [number, number])) : ([1, 1] as [number, number]));
   const reels = show?.reels ?? (dealing ? (["7", "BAR", "GEM"] as [string, string, string]) : undefined);
+  const waitedSeconds =
+    waiting && waitingSince != null ? Math.max(0, Math.floor(now - waitingSince / 1000)) : null;
   const status = mySession
     ? mySession.phase === 0
       ? "Waiting for the house reveal…"
       : "Your move — live on TON"
     : waiting
-      ? "Waiting for the house reveal…"
+      ? `Waiting for the house reveal…${waitedSeconds != null ? ` ${waitedSeconds}s` : ""}`
       : phase === "dealing"
         ? "Dealing"
         : phase === "live"
@@ -899,7 +925,7 @@ export function Board({ table }: { table: TableDef }) {
             {note ? <p className="text-xs text-loss">{note}</p> : null}
             {phase !== "live" && !liveSession && (
               <button type="button" className="pill" onClick={begin} disabled={phase === "dealing" || busy}>
-                {waiting ? "Waiting for the house reveal…" : phase === "dealing" ? "Dealing" : sessionTable && live && !(table.id === "hilo" && !hiloStreak) ? "Start hand on TON" : live ? "Play on TON" : "Play preview"}
+                {waiting ? `Waiting for the house reveal…${waitedSeconds != null ? ` ${waitedSeconds}s · usually under 10s` : ""}` : phase === "dealing" ? "Dealing" : sessionTable && live && !(table.id === "hilo" && !hiloStreak) ? "Start hand on TON" : live ? "Play on TON" : "Play preview"}
               </button>
             )}
             <p className="text-xs text-muted">
@@ -982,7 +1008,9 @@ function LiveControls({
       <div className="grid gap-2">
         <p className="text-xs text-muted" role="status">
           Sent to TON. Waiting for the house to reveal its next secret for this step
-          {left != null && left > 0 ? ` — if it has not revealed in ${countdown(left)}, you can claim the maximum payout of ${formatUnits(BigInt(session.reservedRaw))} RISER.` : "."}
+          {left != null && left > 0
+            ? ` — ${Math.max(0, 600 - left)}s so far, usually under 10 seconds. If it has not revealed in ${countdown(left)}, you can claim the maximum payout of ${formatUnits(BigInt(session.reservedRaw))} RISER.`
+            : "."}
         </p>
         {left != null && left <= 0 && session.pendingQueryId !== "0" ? (
           <div>

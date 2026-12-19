@@ -29,7 +29,7 @@ import {
   chainFromJSON,
 } from './chain.mjs';
 import { loadState, saveState } from './store.mjs';
-import { decideChainSupply, decideReveal } from './decide.mjs';
+import { decideChainSupply, decideReveal, pollDelayMs } from './decide.mjs';
 import {
   buildCommitChainBody,
   buildRevealBody,
@@ -44,6 +44,7 @@ import {
   getKeeperAddress,
   getKeeperBalanceTon,
   sendToHouse,
+  invalidateSeqno,
   friendlyAddress,
   warnIfKeeperMismatch,
 } from './ton.mjs';
@@ -167,6 +168,11 @@ export class Keeper {
     this._warnedUnknownKind = new Set();
     this._warnedEnumIncomplete = false;
     this._warnedHeadTimeoutFor = null;
+    // Adaptive polling: last time a cycle saw pending entries or
+    // revealed/committed. While inside the hot window the loop polls
+    // at fastPollMs instead of the idle pollMs (see decide.pollDelayMs).
+    this._lastActivityAt = null;
+    this._lastKeeperCheckAt = 0;
 
     const loaded = loadState(config.chainFile, config.chainKey);
     this.state = loaded ?? freshState();
@@ -460,7 +466,18 @@ export class Keeper {
     return { pendingByKind, pendingByKindComplete: complete, headInfo };
   }
 
-  async _scanPending(sync) {
+  /**
+   * @param {object} sync _syncChain() result (or a confirm-updated sync
+   *   whose chainData came from the reveal-confirm read — no new RPC)
+   * @param {object} [opts]
+   * @param {boolean} [opts.enumerate] classify pending entries by kind
+   *   via pendingOf. Reveal only needs headNonce + pendingCount from
+   *   chainData, so on the reveal critical path enumeration is deferred
+   *   (enumerate:false): it used to cost one extra gated RPC (≥1.2s on
+   *   public tiers) in front of every reveal, purely for logs/health.
+   *   runOnce enumerates after the reveal loop if entries remain.
+   */
+  async _scanPending(sync, { enumerate = true } = {}) {
     if (sync?.chainData) {
       const cd = sync.chainData;
       const oldest = cd.headNonce > 0n ? cd.headNonce : null;
@@ -492,6 +509,21 @@ export class Keeper {
           pendingByKind: emptyPendingByKind(),
           pendingByKindComplete: false,
           headInfo: null,
+        };
+      }
+      if (!enumerate) {
+        // Deferred: kind data is filled in after the reveal loop if
+        // anything is still pending. A cached head entry (from an
+        // earlier enumeration) is still reported for logs/health.
+        return {
+          pendingCount: cd.pendingCount,
+          oldest,
+          fallback: false,
+          source: 'chainData',
+          deferred: true,
+          pendingByKind: emptyPendingByKind(),
+          pendingByKindComplete: false,
+          headInfo: this._pendingInfoCache.get(oldest.toString()) ?? null,
         };
       }
       const enumerated = await this._enumeratePending(oldest, cd.pendingCount);
@@ -678,9 +710,18 @@ export class Keeper {
 
     // Confirm: chain becomes active, or is queued as next (queue semantics:
     // commitment only switches at exhaustion, nextCommitment shows ours).
+    // First check ~1s after send (the RPC gate spaces the request
+    // itself), then at confirmPollMs — waiting a full confirm period
+    // before even looking was pure added latency.
     const deadline = Date.now() + this.config.confirmTimeoutMs;
+    let firstCheck = true;
     while (Date.now() < deadline) {
-      await sleep(this.config.confirmPollMs ?? CONFIRM_POLL_MS);
+      await sleep(
+        firstCheck
+          ? Math.min(1000, this.config.confirmPollMs ?? CONFIRM_POLL_MS)
+          : (this.config.confirmPollMs ?? CONFIRM_POLL_MS),
+      );
+      firstCheck = false;
       let cd;
       try {
         cd = await getChainData(this.client, this.house);
@@ -749,6 +790,11 @@ export class Keeper {
     const beforeRevealsLeft = sync.revealsLeft;
 
     for (let attempt = 1; attempt <= MAX_REVEAL_ATTEMPTS; attempt++) {
+      if (attempt > 1) {
+        // A previous attempt did not confirm: its external message may
+        // or may not have consumed a seqno. Re-read it before resending.
+        invalidateSeqno(this.wallet);
+      }
       await sendToHouse(
         this.client,
         this.wallet,
@@ -761,41 +807,108 @@ export class Keeper {
         attempt,
       });
 
+      // Confirm with ONE chainData read per poll (same RPC count as the
+      // old chainCommitment poll, but it also returns pendingCount +
+      // headNonce + revealsLeft, so the next reveal — or an empty
+      // queue — needs no extra sync read afterwards). First check ~1s
+      // after send; the RPC gate spaces requests, so this cannot burst.
+      // The live service waited a flat 4s before its first look, which
+      // was most of the send→confirmed time in its logs.
       const deadline = Date.now() + this.config.confirmTimeoutMs;
+      let firstCheck = true;
       while (Date.now() < deadline) {
-        await sleep(this.config.confirmPollMs ?? CONFIRM_POLL_MS);
+        await sleep(
+          firstCheck
+            ? Math.min(1000, this.config.confirmPollMs ?? CONFIRM_POLL_MS)
+            : (this.config.confirmPollMs ?? CONFIRM_POLL_MS),
+        );
+        firstCheck = false;
+        let cd;
+        try {
+          cd = await getChainData(this.client, this.house);
+        } catch {
+          continue; // RPC blip/429 during confirm: keep waiting
+        }
+        if (cd) {
+          const c = cd.commitment;
+          if (c.equals(revealBuf)) {
+            return this._revealConfirmed(entry, sync, pending, cd);
+          }
+          if (prevCommitment && !c.equals(prevCommitment)) {
+            // Exhaustion activation: revealing the last link with a queued
+            // next chain activates that chain in the same transaction, so
+            // the commitment jumps straight to the next chain's commitment
+            // instead of landing on our reveal. That is a confirmation.
+            const activated = this.entries.find(
+              (e) => e !== entry && e.chain && e.chain.commitment.equals(c),
+            );
+            if (activated && beforeRevealsLeft === 1) {
+              log.info('Reveal confirmed; chain exhausted and queued next chain activated', {
+                ...headFields,
+                nextChainId: activated.meta.id,
+              });
+              sync._needsResync = true; // active chain changed under us
+              return this._revealConfirmed(entry, sync, pending, cd);
+            }
+            log.warn('commitment changed to unexpected value during reveal — resyncing', {
+              commitment: shortHex(c.toString('hex')),
+            });
+            sync._needsResync = true;
+            return 'timeout';
+          }
+          if (cd.headNonce !== nonce) {
+            // Same snapshot: commitment unchanged but our entry is no
+            // longer head — it left the queue without consuming the
+            // link (TimeoutSettle). Detecting it here saves waiting
+            // out the whole confirm timeout before the next reveal.
+            log.info('pending entry settled/timed out without consuming link; link kept for next entry', {
+              ...headFields,
+              revealIndex: sync.nextIndex,
+              consequence: pending.headInfo
+                ? pendingTimeoutConsequence(pending.headInfo.kind)
+                : undefined,
+            });
+            sync.chainData = cd;
+            sync.revealsLeft = cd.revealsLeft;
+            this._dropPending(pending, nonce);
+            return 'gone';
+          }
+          continue;
+        }
+        // chainData getter unavailable (cached as missing, so this
+        // costs no extra RPC): fall back to the commitment getter.
         let c;
         try {
           c = await getChainCommitment(this.client, this.house);
         } catch {
-          continue; // RPC blip/429 during confirm: keep waiting
+          continue;
         }
         if (c && c.equals(revealBuf)) {
+          sync._needsResync = true;
           return this._revealConfirmed(entry, sync, pending);
         }
         if (c && prevCommitment && !c.equals(prevCommitment) && !c.equals(revealBuf)) {
-          // Exhaustion activation: revealing the last link with a queued
-          // next chain activates that chain in the same transaction, so
-          // the commitment jumps straight to the next chain's commitment
-          // instead of landing on our reveal. That is a confirmation.
           const activated = this.entries.find(
             (e) => e !== entry && e.chain && e.chain.commitment.equals(c),
           );
-          if (activated && sync.revealsLeft === 1) {
+          if (activated && beforeRevealsLeft === 1) {
             log.info('Reveal confirmed; chain exhausted and queued next chain activated', {
               ...headFields,
               nextChainId: activated.meta.id,
             });
+            sync._needsResync = true;
             return this._revealConfirmed(entry, sync, pending);
           }
           log.warn('commitment changed to unexpected value during reveal — resyncing', {
             commitment: shortHex(c.toString('hex')),
           });
+          sync._needsResync = true;
           return 'timeout';
         }
         if (c === null && beforeRevealsLeft !== null) {
           const rl = await getRevealsLeft(this.client, this.house);
           if (rl !== null && rl === beforeRevealsLeft - 1) {
+            sync._needsResync = true;
             return this._revealConfirmed(entry, sync, pending);
           }
         }
@@ -808,9 +921,14 @@ export class Keeper {
       const cd = await getChainData(this.client, this.house);
       if (cd) {
         stillPending = cd.headNonce === nonce;
+        if (!stillPending) {
+          sync.chainData = cd;
+          sync.revealsLeft = cd.revealsLeft;
+        }
       } else {
         const info = await getPendingInfo(this.client, this.house, nonce);
         stillPending = info === null ? null : info.found;
+        if (stillPending === false) sync._needsResync = true;
       }
       if (stillPending === false) {
         log.info('pending entry settled/timed out without consuming link; link kept for next entry', {
@@ -835,11 +953,22 @@ export class Keeper {
     return 'timeout';
   }
 
-  _revealConfirmed(entry, sync, pending) {
+  _revealConfirmed(entry, sync, pending, cd = null) {
     const settledNonce = pending.oldest;
     sync.nextIndex += 1;
-    sync.revealsLeft -= 1;
-    sync.commitment = entry.chain.reveals[sync.nextIndex - 1];
+    if (cd && !sync._needsResync) {
+      // The confirm read is a consistent snapshot: adopt it so the
+      // next reveal (or the empty-queue health) needs no sync RPC.
+      // On next-chain activation _needsResync is set and runOnce
+      // re-syncs instead, because the active chain changed.
+      sync.chainData = cd;
+      sync.commitment = cd.commitment;
+      sync.revealsLeft = cd.revealsLeft;
+      sync.nextChainQueued = !!cd.nextSet;
+    } else {
+      sync.revealsLeft -= 1;
+      sync.commitment = entry.chain.reveals[sync.nextIndex - 1];
+    }
     entry.meta.nextIndex = sync.nextIndex;
     this.state.lastRevealAt = new Date().toISOString();
     const headFields = pendingLogFields(pending.headInfo, settledNonce);
@@ -879,10 +1008,34 @@ export class Keeper {
 
   // --- main cycle --------------------------------------------------------------
 
+  /**
+   * Fill in deferred kind enumeration (see _scanPending) once reveals
+   * are done / impossible, for health + timeout warnings. A failure
+   * here (429 etc.) only leaves kind data partial — it must never
+   * fail a cycle that already revealed successfully.
+   */
+  async _fillDeferred(pending) {
+    if (!pending?.deferred || pending.pendingCount <= 0 || pending.oldest === null) {
+      return pending;
+    }
+    try {
+      const enumerated = await this._enumeratePending(pending.oldest, pending.pendingCount);
+      Object.assign(pending, enumerated, { deferred: false });
+    } catch (err) {
+      log.warn('pending enumeration failed — kind data partial this cycle (reveals unaffected)', {
+        error: err.message,
+        pending: pending.pendingCount,
+      });
+    }
+    return pending;
+  }
+
   async runOnce() {
     this._cycle += 1;
+    const cycleStartedAt = Date.now();
     let sync = await this._syncChain();
-    let pending = await this._scanPending(sync);
+    let pending = await this._scanPending(sync, { enumerate: false });
+    if (pending.pendingCount > 0) this._lastActivityAt = Date.now();
 
     // Chain supply.
     let prepared = this._preparedEntry();
@@ -901,9 +1054,11 @@ export class Keeper {
     }
     if (supply.commit && prepared) {
       await this._commitPrepared(prepared, sync);
+      this._lastActivityAt = Date.now();
       // Re-sync: commit may have activated or queued the prepared chain.
       sync = await this._syncChain();
-      pending = await this._scanPending(sync);
+      pending = await this._scanPending(sync, { enumerate: false });
+      if (pending.pendingCount > 0) this._lastActivityAt = Date.now();
     }
 
     // Reveals: drain FIFO queue, one confirmed link at a time.
@@ -916,6 +1071,9 @@ export class Keeper {
       });
       if (!decision.reveal || pending.oldest === null) {
         if (pending.pendingCount > 0) {
+          // Cannot reveal anyway: enumeration is off the critical
+          // path here, and the warning/health should carry real kinds.
+          await this._fillDeferred(pending);
           log.warn('pending entries waiting but cannot reveal', {
             reason: pending.oldest === null ? 'no-head-nonce' : decision.reason,
             pending: pending.pendingCount,
@@ -934,14 +1092,39 @@ export class Keeper {
       const result = await this._revealOldest(sync, pending);
       if (result === 'confirmed' || result === 'gone') {
         revealed += 1;
-        // Refresh exact head/count/position (also picks up next-chain
-        // activation at exhaustion) before revealing the next round.
-        sync = await this._syncChain();
-        pending = await this._scanPending(sync);
+        this._lastActivityAt = Date.now();
+        if (sync._needsResync || !sync.chainData) {
+          // Next-chain activation, or no chainData snapshot to reuse:
+          // refresh exact head/count/position before the next round.
+          sync = await this._syncChain();
+        }
+        // Otherwise sync.chainData is the confirm snapshot itself —
+        // scanning it costs no RPC, and its headNonce is the exact
+        // next entry to reveal. (Previously every reveal paid an
+        // extra sync + enumeration round-trip before the next one.)
+        pending = await this._scanPending(sync, { enumerate: false });
+        if (pending.pendingCount > 0) this._lastActivityAt = Date.now();
         continue;
       }
       break; // timeout or dry-run: wait for next cycle
     }
+
+    if (sync._needsResync && pending.pendingCount > 0) {
+      // Reveal timed out / commitment moved unexpectedly: one resync
+      // so health reports the real queue, not the pre-reveal snapshot.
+      try {
+        sync = await this._syncChain();
+        pending = await this._scanPending(sync, { enumerate: false });
+      } catch (err) {
+        log.warn('resync after reveal timeout failed — health may be stale this cycle', {
+          error: err.message,
+        });
+      }
+    }
+
+    // Kind enumeration for whatever is still pending (health +
+    // head-timeout warning below), now that reveals are done.
+    await this._fillDeferred(pending);
 
     // Head-entry timeout warning: entries still pending after the reveal
     // loop (dry-run, reveal timeout, cannot reveal) that are near/past
@@ -967,8 +1150,17 @@ export class Keeper {
       this._warnedHeadTimeoutFor = null;
     }
 
-    // Periodic keeper-address + balance checks.
-    if (this.wallet && this._cycle % 20 === 1) {
+    // Periodic keeper-address + balance checks. Time-based (every
+    // 10 min) and never while entries are pending: the old
+    // every-20-cycles check cost two gated RPCs (~2.4s on public
+    // tiers) in front of the next cycle's detection, and at the fast
+    // poll period 20 cycles arrives four times sooner.
+    if (
+      this.wallet &&
+      pending.pendingCount === 0 &&
+      Date.now() - this._lastKeeperCheckAt >= 10 * 60 * 1000
+    ) {
+      this._lastKeeperCheckAt = Date.now();
       try {
         const onChainKeeper = await getKeeperAddress(this.client, this.house);
         warnIfKeeperMismatch(onChainKeeper, this.wallet.address, this.config.network);
@@ -1015,6 +1207,16 @@ export class Keeper {
       network: this.config.network,
       dryRun: this.config.dryRun,
       unknownChain: sync.unknownChain,
+      // Latency observability: which poll regime the loop is in and
+      // how long this cycle's work took (reveals included).
+      pollMs: this.config.pollMs,
+      fastPollMs: this.config.fastPollMs ?? this.config.pollMs,
+      hot:
+        this._lastActivityAt != null &&
+        (this.config.hotWindowMs ?? 0) > 0 &&
+        Date.now() - this._lastActivityAt < this.config.hotWindowMs,
+      rpcMinIntervalMs: this.config.rpcMinIntervalMs ?? 1200,
+      lastCycleMs: Date.now() - cycleStartedAt,
       updatedAt: new Date().toISOString(),
     };
     return this.health;
@@ -1023,10 +1225,23 @@ export class Keeper {
   async start() {
     let backoffMs = 1000;
     while (!this.stopped) {
+      const cycleStartedAt = Date.now();
       try {
         await this.runOnce();
         backoffMs = 1000;
-        await sleep(this.config.pollMs);
+        // Adaptive, period-based sleep: fast poll while hot (pending
+        // seen / reveal sent recently), idle poll otherwise, minus
+        // the time this cycle already took. See decide.pollDelayMs.
+        await sleep(
+          pollDelayMs({
+            pollMs: this.config.pollMs,
+            fastPollMs: this.config.fastPollMs,
+            hotWindowMs: this.config.hotWindowMs,
+            lastActivityAt: this._lastActivityAt,
+            now: Date.now(),
+            cycleMs: Date.now() - cycleStartedAt,
+          }),
+        );
       } catch (err) {
         this.health = { ...this.health, ok: false, updatedAt: new Date().toISOString() };
         const rateLimited = /429/.test(err.message ?? '');

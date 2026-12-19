@@ -37,18 +37,19 @@ pending entry with `reveal` as the randomness seed, then sets
 [`src/chain.mjs`](src/chain.mjs) — if the contract's hash ever changes, change
 `hashValue` there and nothing else.
 
-The loop (every `KEEPER_POLL_MS`, default 3s):
+The loop (poll period `KEEPER_POLL_MS`, default 3s idle; `KEEPER_FAST_POLL_MS`, default 1.5s, for `KEEPER_HOT_WINDOW_MS` after pending/reveal activity — see Reveal latency below):
 
 1. **Sync** position from the on-chain `chainCommitment()` by finding it inside
    a stored chain (commitment index map, O(1) per poll) — restart recovery
    never trusts local counters.
-2. **Scan** pending entries via `chainData()` (`pendingCount` + `headNonce`),
-   then enumerate them with `pendingOf(q)` (full v4 tuple: kind, sessionId,
-   action, arg, deadline, …) for the kind breakdown and head-entry health.
-   Enumeration is cached (entry fields are immutable; overdue entries are
-   re-verified) and RPC-budgeted, and partial kind data never blocks
-   revealing. Falls back to `nonce()` + `pendingOf(q)` scanning without
-   `chainData()`.
+2. **Scan** pending entries via `chainData()` (`pendingCount` + `headNonce`).
+   Kind enumeration with `pendingOf(q)` (full v4 tuple: kind, sessionId,
+   action, arg, deadline, …) is **deferred until after the reveal loop** —
+   Reveal only needs the head nonce, and enumeration in front of it cost
+   one extra gated RPC per reveal purely for logs/health. Enumeration is
+   cached (entry fields are immutable; overdue entries are re-verified)
+   and RPC-budgeted, and partial kind data never blocks revealing. Falls
+   back to `nonce()` + `pendingOf(q)` scanning without `chainData()`.
 3. **Chain supply**: when `revealsLeft < KEEPER_ROTATE_BELOW` (default 500),
    generate + persist (encrypted) the next chain and commit it — the contract
    queues it as the next chain and activates it automatically at exhaustion,
@@ -100,11 +101,15 @@ down offline, fund ~1 TON, and put the words only in the Railway env var.
 | `KEEPER_CHAIN_FILE` | | `./data/keeper-chain.enc.json` | encrypted chain state path (Railway: point at a volume, e.g. `/data/keeper-chain.enc.json`) |
 | `NETWORK` | | `testnet` | `testnet` \| `mainnet` (also selects W5 wallet id) |
 | `TON_RPC_ENDPOINT` | | toncenter for network | JSON-RPC endpoint override |
-| `TONCENTER_API_KEY` | strongly recommended | — | toncenter free tier 429s within seconds at this poll rate — get a free key or use your own RPC |
+| `TONCENTER_API_KEY` | strongly recommended | — | raises the toncenter rate ceiling; with a key + toncenter endpoint the RPC gate auto-shrinks 1200ms → 250ms (see Reveal latency). Get a free key at toncenter.com |
 | `KEEPER_DRY_RUN` | | — | `1` = print actions, send nothing (chain still generated + persisted encrypted, so a later real run commits the same chain) |
 | `KEEPER_CHAIN_LENGTH` | | `50000` | reveals per chain (single rounds + session steps + lottery draws) |
 | `KEEPER_ROTATE_BELOW` | | `500` | prepare/commit next chain below this many reveals |
-| `KEEPER_POLL_MS` | | `3000` | poll interval |
+| `KEEPER_POLL_MS` | | `3000` | idle poll period (one `chainData` read per cycle ≈ 20 req/min) |
+| `KEEPER_FAST_POLL_MS` | | `1500` | poll period while hot (pending seen / reveal sent within the hot window) |
+| `KEEPER_HOT_WINDOW_MS` | | `180000` | how long activity keeps the loop at the fast period |
+| `KEEPER_CONFIRM_POLL_MS` | | `1200` | reveal/commit confirm poll period (first check ~1s after send) |
+| `KEEPER_RPC_MIN_INTERVAL_MS` | | `1200` public / `250` keyed toncenter | min spacing between RPC request starts — the 429 guard; do not lower on public tiers |
 | `KEEPER_MSG_VALUE_TON` | | `0.05` | TON attached to each commit/reveal — **minimum 0.02** (v4 reveal gas); lower values are rejected at startup and at send time |
 | `KEEPER_LOW_BALANCE_TON` | | `0.2` | warn below this keeper balance |
 | `KEEPER_CONFIRM_TIMEOUT_MS` | | `90000` | wait for on-chain confirmation before retry logic |
@@ -122,6 +127,47 @@ its key while a chain is live means pending entries cannot be revealed**
 (single/session entries timeout-settle at max payout after 600s, a lottery
 draw reopens; the owner can force-rotate the chain
 when nothing is pending — see playbook).
+
+## Reveal latency
+
+Measured on the live testnet service (2026-12-19, first two real
+reveals, from keeper logs + entry deadlines): the round landed
+on-chain **8s and 11s before the keeper even sent its reveal**, and
+keeper-side confirmation took another **4.2s** each — 12–15s from
+round-on-chain to settled, before the frontend's own poll noticed.
+Causes, in order: `KEEPER_POLL_MS=10000` idle sleep (detection delay
+0–10s), three extra gated RPCs around every reveal (`pendingOf`
+enumeration before, fresh `getSeqno`, sync + enumeration after) at
+the 1.2s public-tier gate, and `KEEPER_CONFIRM_POLL_MS=4000` (first
+confirm look a flat 4s after send).
+
+Current path, per reveal on public RPC: detect within one poll
+period (3s idle / 1.5s hot, period-based so cycle time counts),
+**one** `chainData` sync read, send (seqno cached — the bot wallet
+only ever sends from this process, one message in flight), confirm
+with one `chainData` read per poll starting ~1s after send, and that
+confirm snapshot doubles as the next sync. Typical round-on-chain →
+settled is now roughly **3–7s** (detection ≤3s idle / ≤1.5s hot, send
+after one gate spacing, 1–2 TON block hops, first confirm look at
+~1s), and the frontend polls settlement in parallel every ~1.2s and
+stops the animation the moment it sees the result.
+
+**The remaining lever is `TONCENTER_API_KEY`.** Public tiers allow
+~1 req/s per IP (Railway egress is shared), which is why every keeper
+request is serialized behind the 1.2s gate — removing that gate
+caused a real 429 outage and must not be repeated. With a free
+toncenter API key the ceiling rises and the keeper automatically
+shrinks the gate to 250ms. To use it: create a key at toncenter.com,
+set `TONCENTER_API_KEY` on the keeper service, and remove the
+`TON_RPC_ENDPOINT` override (or point it at toncenter's
+`https://testnet.toncenter.com/api/v2/jsonRPC` /
+`https://toncenter.com/api/v2/jsonRPC` — a key pointed at another
+public endpoint does not raise that endpoint's limit, so the gate
+stays at 1.2s there). Expected gain: each gated step drops ~1s, so
+detection→send→confirm tightens by roughly 2–3s and queued reveals
+drain ~1s apart instead of ~2.4s. Never put the key in the frontend
+(anything `VITE_*` is public); the browser reads public toncenter
+from the player's own IP.
 
 ## Run locally
 

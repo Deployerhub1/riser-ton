@@ -76,61 +76,77 @@ export function buildRevealBody(nonce, reveal32) {
 
 // Public RPC tiers (toncenter/onfinality without a key) allow ~1 req/s per
 // IP, and Railway egress IPs are shared — unthrottled bursts 429 instantly
-// and the keeper can never commit/reveal. Serialize every HTTP request
-// through a min-interval gate and retry 429/5xx with backoff inside the
-// adapter, so a rate-limited call eventually lands instead of failing the
-// whole cycle.
-const RPC_MIN_INTERVAL_MS = 1200;
-let rpcChain = Promise.resolve();
-let rpcLastStart = 0;
-function throttledAdapter(config) {
-  const run = async () => {
-    const wait = rpcLastStart + RPC_MIN_INTERVAL_MS - Date.now();
-    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-    rpcLastStart = Date.now();
-    let lastErr;
-    for (let attempt = 0; attempt < 6; attempt++) {
-      try {
-        const res = await fetch(config.url, {
-          method: (config.method ?? 'post').toUpperCase(),
-          headers: config.headers ?? {},
-          body: config.data,
-        });
-        const text = await res.text();
-        let data;
-        try { data = JSON.parse(text); } catch { data = text; }
-        if (res.status === 429 || res.status >= 500) {
-          lastErr = new Error(`Request failed with status code ${res.status}`);
-          lastErr.response = { status: res.status, data };
-          await new Promise((r) => setTimeout(r, 5000 * (attempt + 1)));
+// and the keeper can never commit/reveal (that was a real outage). So
+// serialize every HTTP request through a min-interval gate and retry
+// 429/5xx with backoff inside the adapter, so a rate-limited call
+// eventually lands instead of failing the whole cycle.
+//
+// The gate interval comes from config (KEEPER_RPC_MIN_INTERVAL_MS,
+// default 1200ms on public tiers, 250ms with a toncenter API key —
+// see config.mjs). Latency work must cut the *number* of requests on
+// the reveal path, never remove this gate: at 1200ms spacing the
+// keeper stays at ~0.83 req/s worst-case, under the public ceiling.
+function makeThrottledAdapter(minIntervalMs) {
+  let rpcChain = Promise.resolve();
+  let rpcLastStart = 0;
+  return function throttledAdapter(config) {
+    const run = async () => {
+      const wait = rpcLastStart + minIntervalMs - Date.now();
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      rpcLastStart = Date.now();
+      let lastErr;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        try {
+          const res = await fetch(config.url, {
+            method: (config.method ?? 'post').toUpperCase(),
+            headers: config.headers ?? {},
+            body: config.data,
+          });
+          const text = await res.text();
+          let data;
+          try { data = JSON.parse(text); } catch { data = text; }
+          if (res.status === 429 || res.status >= 500) {
+            lastErr = new Error(`Request failed with status code ${res.status}`);
+            lastErr.response = { status: res.status, data };
+            // Honour Retry-After when the provider sends one (seconds),
+            // capped so a bogus header cannot stall reveals for minutes;
+            // otherwise the proven 5s/10s/15s… backoff. Never retry a
+            // 429 sooner than 5s — that is what turned rate limits into
+            // a permanent outage before.
+            const retryAfterSec = Number(res.headers?.get?.('retry-after'));
+            const backoffMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+              ? Math.min(30000, Math.max(5000, retryAfterSec * 1000))
+              : 5000 * (attempt + 1);
+            if (attempt < 5) await new Promise((r) => setTimeout(r, backoffMs));
+            rpcLastStart = Date.now();
+            continue;
+          }
+          if (res.status >= 400) {
+            const err = new Error(`Request failed with status code ${res.status}`);
+            err.response = { status: res.status, data };
+            throw err;
+          }
+          return { data, status: res.status, statusText: res.statusText, headers: {}, config };
+        } catch (err) {
+          if (err.response) throw err;
+          lastErr = err;
+          await new Promise((r) => setTimeout(r, 3000 * (attempt + 1)));
           rpcLastStart = Date.now();
-          continue;
         }
-        if (res.status >= 400) {
-          const err = new Error(`Request failed with status code ${res.status}`);
-          err.response = { status: res.status, data };
-          throw err;
-        }
-        return { data, status: res.status, statusText: res.statusText, headers: {}, config };
-      } catch (err) {
-        if (err.response) throw err;
-        lastErr = err;
-        await new Promise((r) => setTimeout(r, 3000 * (attempt + 1)));
-        rpcLastStart = Date.now();
       }
-    }
-    throw lastErr;
+      throw lastErr;
+    };
+    const result = rpcChain.then(run, run);
+    rpcChain = result.catch(() => {});
+    return result;
   };
-  const result = rpcChain.then(run, run);
-  rpcChain = result.catch(() => {});
-  return result;
 }
 
 export function createClient(config) {
   return new TonClient({
     endpoint: config.rpcEndpoint,
     apiKey: config.toncenterApiKey ?? undefined,
-    httpAdapter: throttledAdapter,
+    httpAdapter: makeThrottledAdapter(config.rpcMinIntervalMs ?? 1200),
   });
 }
 
@@ -334,9 +350,26 @@ export async function getPending(client, house, queryId) {
 // --- sending ---------------------------------------------------------------
 
 /**
+ * Seqno cache. The keeper wallet is a dedicated bot wallet that only
+ * this process sends from, strictly one message in flight at a time,
+ * so the next seqno is known locally after every successful send.
+ * Fetching it fresh cost one extra gated RPC (≥1.2s on public tiers)
+ * in front of every single reveal. The cache is short-lived and is
+ * dropped on any send error and whenever a confirm times out (see
+ * invalidateSeqno callers in keeper.mjs), so a wallet that was used
+ * elsewhere, or a send whose fate is unknown, always re-reads the
+ * real seqno before the next attempt.
+ */
+const SEQNO_CACHE_MS = 15 * 60 * 1000;
+
+export function invalidateSeqno(keeper) {
+  if (keeper) keeper._seqnoCache = null;
+}
+
+/**
  * Send one internal message from the keeper wallet to the house.
- * Fetches a fresh seqno each time (keeper sends are infrequent and strictly
- * sequential — one in flight at a time, confirmed before the next).
+ * Sends are strictly sequential — one in flight at a time, confirmed
+ * before the next — which is what makes the seqno cache above safe.
  */
 export async function sendToHouse(client, keeper, config, body) {
   // Attach floor: v4 Reveal settlement (poker showdowns) needs ~0.013 TON
@@ -349,20 +382,32 @@ export async function sendToHouse(client, keeper, config, body) {
     );
   }
   const house = Address.parse(config.houseAddress);
-  const seqno = await keeper.opened.getSeqno();
-  await keeper.opened.sendTransfer({
-    seqno,
-    secretKey: keeper.secretKey,
-    sendMode: SendMode.PAY_GAS_SEPARATELY,
-    messages: [
-      internal({
-        to: house,
-        value: toNano(String(config.msgValueTon)),
-        bounce: true, // failed commit/reveal returns the float
-        body,
-      }),
-    ],
-  });
+  const cached = keeper._seqnoCache;
+  const seqno =
+    cached && Date.now() - cached.at < SEQNO_CACHE_MS
+      ? cached.seqno
+      : await keeper.opened.getSeqno();
+  try {
+    await keeper.opened.sendTransfer({
+      seqno,
+      secretKey: keeper.secretKey,
+      sendMode: SendMode.PAY_GAS_SEPARATELY,
+      messages: [
+        internal({
+          to: house,
+          value: toNano(String(config.msgValueTon)),
+          bounce: true, // failed commit/reveal returns the float
+          body,
+        }),
+      ],
+    });
+  } catch (err) {
+    // Unknown whether the external message landed; never guess the
+    // next seqno after that.
+    invalidateSeqno(keeper);
+    throw err;
+  }
+  keeper._seqnoCache = { seqno: seqno + 1, at: Date.now() };
   return { seqno };
 }
 

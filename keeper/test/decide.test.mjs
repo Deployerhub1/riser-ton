@@ -97,3 +97,23 @@ test('decideReveal gates', () => {
   assert.equal(decideReveal({ pendingCount: 1, hasActiveChain: true, revealsLeft: 1 }).reveal, true);
   assert.equal(decideReveal({ pendingCount: 1, hasActiveChain: true, revealsLeft: null }).reveal, true);
 });
+
+import { pollDelayMs } from '../src/decide.mjs';
+
+test('pollDelayMs: idle period minus cycle time, floored', () => {
+  const s = { pollMs: 3000, fastPollMs: 1500, hotWindowMs: 180000, lastActivityAt: null, now: 1_000_000 };
+  assert.equal(pollDelayMs({ ...s, cycleMs: 0 }), 3000);
+  assert.equal(pollDelayMs({ ...s, cycleMs: 800 }), 2200);
+  assert.equal(pollDelayMs({ ...s, cycleMs: 9000 }), 250); // never busy-loop
+});
+
+test('pollDelayMs: hot window uses fast period, then cools down', () => {
+  const now = 1_000_000;
+  const s = { pollMs: 10000, fastPollMs: 1500, hotWindowMs: 180000, now, cycleMs: 400 };
+  assert.equal(pollDelayMs({ ...s, lastActivityAt: now - 1000 }), 1100);
+  assert.equal(pollDelayMs({ ...s, lastActivityAt: now - 179999 }), 1100);
+  assert.equal(pollDelayMs({ ...s, lastActivityAt: now - 180000 }), 9600);
+  assert.equal(pollDelayMs({ ...s, lastActivityAt: null }), 9600);
+  // A fast period configured slower than idle never slows the loop.
+  assert.equal(pollDelayMs({ ...s, fastPollMs: 20000, lastActivityAt: now }), 9600);
+});

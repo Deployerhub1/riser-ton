@@ -35,6 +35,11 @@ async function main() {
     rotateBelow: config.rotateBelow,
     msgValueTon: config.msgValueTon,
     pollMs: config.pollMs,
+    fastPollMs: config.fastPollMs,
+    hotWindowMs: config.hotWindowMs,
+    confirmPollMs: config.confirmPollMs,
+    rpcMinIntervalMs: config.rpcMinIntervalMs,
+    toncenterApiKeySet: !!config.toncenterApiKey,
     hashDefinition: HASH_DEFINITION,
   });
   if (config.dryRun) {

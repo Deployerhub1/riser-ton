@@ -161,6 +161,17 @@ async function getterTonapi(
   return parseTonapiStack(data.stack);
 }
 
+export type GetterOptions = {
+  /**
+   * Fast poll mode: one toncenter attempt, one TonAPI attempt, no
+   * retry backoff. For settlement polling, where the poll loop itself
+   * is the retry — the normal 3-attempts-with-backoff path could add
+   * seconds inside a single poll iteration before the loop ever saw
+   * the settled round, while the table kept rolling.
+   */
+  fast?: boolean;
+};
+
 /**
  * One getter call: toncenter with retries first, TonAPI as fallback.
  * Args are addresses or integers — all this app ever passes.
@@ -169,7 +180,15 @@ export async function runGetter(
   address: Address,
   method: string,
   args: (Address | bigint)[] = [],
+  opts: GetterOptions = {},
 ): Promise<StackValue[]> {
+  if (opts.fast) {
+    try {
+      return await getterToncenter(address, method, args);
+    } catch {
+      return getterTonapi(address, method, args);
+    }
+  }
   try {
     return await withRetry(() => getterToncenter(address, method, args), PRIMARY_ATTEMPTS);
   } catch {

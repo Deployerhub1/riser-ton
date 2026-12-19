@@ -126,3 +126,35 @@ export function decideReveal(s) {
   }
   return { reveal: true, reason: 'pending-waiting' };
 }
+
+/**
+ * How long to sleep before the next poll cycle.
+ *
+ * Period-based, not sleep-after-work: the target is a poll *period*
+ * (idle `pollMs`, or `fastPollMs` while hot), so a cycle that itself
+ * took 800ms of RPC sleeps 800ms less. Sleeping the full interval
+ * after every cycle quietly stretches the real period by the cycle
+ * time. A floor keeps a slow/overrunning cycle from busy-looping —
+ * the RPC gate in ton.mjs still spaces every request regardless.
+ *
+ * "Hot" = a pending entry was seen or a reveal/commit happened within
+ * `hotWindowMs`: the next round from a player who is actively playing
+ * is detected at the fast period instead of waiting out the idle one.
+ *
+ * @param {object} s
+ * @param {number} s.pollMs idle poll period
+ * @param {number} [s.fastPollMs] hot poll period (defaults to pollMs)
+ * @param {number} [s.hotWindowMs] how long activity keeps the loop hot
+ * @param {number|null} [s.lastActivityAt] ms epoch of last pending/reveal
+ * @param {number} s.now ms epoch
+ * @param {number} [s.cycleMs] how long the just-finished cycle took
+ * @returns {number} ms to sleep before the next cycle
+ */
+export function pollDelayMs(s) {
+  const hot =
+    s.lastActivityAt != null &&
+    s.hotWindowMs > 0 &&
+    s.now - s.lastActivityAt < s.hotWindowMs;
+  const period = hot ? Math.min(s.fastPollMs ?? s.pollMs, s.pollMs) : s.pollMs;
+  return Math.max(250, period - (s.cycleMs ?? 0));
+}

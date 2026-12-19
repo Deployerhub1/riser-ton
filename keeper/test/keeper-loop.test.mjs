@@ -33,6 +33,8 @@ class FakeHouse {
     this.nonce = 0n;
     this.pending = new Map(); // queryId -> {kind, sessionId, action, arg, game, deadline}
     this.sends = [];
+    this.calls = {}; // getter name -> count, for RPC-budget tests
+    this.seqnoCalls = 0;
     this.reclaimRaceOnce = false; // next reveal: entry vanishes, link kept
   }
   play(opts = {}) {
@@ -62,6 +64,7 @@ class FakeHouse {
       : 0n;
   }
   async runMethodWithError(_addr, name, stack = []) {
+    this.calls[name] = (this.calls[name] ?? 0) + 1;
     const int = (v) => new TupleReader([{ type: 'int', value: BigInt(v) }]);
     switch (name) {
       case 'nonce': return { exit_code: 0, stack: int(this.nonce) };
@@ -187,7 +190,7 @@ function makeKeeper(house, chainFile, overrides = {}) {
     address: Address.parse(HOUSE),
     secretKey: Buffer.alloc(64),
     opened: {
-      getSeqno: async () => house.sends.length,
+      getSeqno: async () => { house.seqnoCalls += 1; return house.sends.length; },
       sendTransfer: async ({ messages }) =>
         house.applySend(messages[0].body, messages[0].info.value.coins),
     },
@@ -457,4 +460,40 @@ test('enumeration skips settled gaps (non-head timeout) and counts kinds correct
   assert.equal(house.revealsLeft, 18);
   assert.equal(health.pendingSeen, 0);
   assert.equal(health.pendingByKindComplete, true);
+});
+
+test('latency: one reveal = sync + send + one confirm read, no pendingOf/seqno RPC', async () => {
+  const house = new FakeHouse();
+  const keeper = makeKeeper(house, tmpChainFile());
+  await keeper.runOnce(); // commit (seqno fetched once here)
+  house.calls = {};
+  house.seqnoCalls = 0;
+  house.play();
+  const health = await keeper.runOnce();
+  assert.equal(house.pending.size, 0);
+  // chainData: 1 sync + 1 confirm. The confirm snapshot is reused, so
+  // no post-reveal sync; enumeration is deferred off the critical
+  // path and the queue is empty, so pendingOf is never called; the
+  // seqno comes from cache. Every one of those used to be an extra
+  // gated RPC (≥1.2s each on public tiers) around every reveal.
+  assert.equal(house.calls.chainData, 2);
+  assert.equal(house.calls.pendingOf ?? 0, 0);
+  assert.equal(house.calls.chainCommitment ?? 0, 0);
+  assert.equal(house.seqnoCalls, 0);
+  assert.equal(health.hot, true);
+  assert.equal(health.pendingSeen, 0);
+});
+
+test('latency: draining 3 pending = 1 sync + 3 confirm reads, no enumeration', async () => {
+  const house = new FakeHouse();
+  const keeper = makeKeeper(house, tmpChainFile());
+  await keeper.runOnce(); // commit
+  house.calls = {};
+  house.seqnoCalls = 0;
+  house.play(); house.play(); house.play();
+  await keeper.runOnce();
+  assert.equal(house.pending.size, 0);
+  assert.equal(house.calls.chainData, 4);
+  assert.equal(house.calls.pendingOf ?? 0, 0);
+  assert.equal(house.seqnoCalls, 0);
 });
