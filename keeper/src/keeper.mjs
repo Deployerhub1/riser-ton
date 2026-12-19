@@ -655,12 +655,21 @@ export class Keeper {
 
     entry.meta.commitSentAt = new Date().toISOString();
     this._persist(); // persist intent before sending
-    await sendToHouse(
-      this.client,
-      this.wallet,
-      this.config,
-      buildCommitChainBody(entry.chain.commitment, entry.chain.total),
-    );
+    try {
+      await sendToHouse(
+        this.client,
+        this.wallet,
+        this.config,
+        buildCommitChainBody(entry.chain.commitment, entry.chain.total),
+      );
+    } catch (err) {
+      // Send never left (e.g. toncenter 429 on getSeqno/sendBoc): clear the
+      // intent so the next cycle retries instead of waiting out the full
+      // commit cooldown for a message that was never sent.
+      entry.meta.commitSentAt = null;
+      this._persist();
+      throw err;
+    }
     log.info('CommitChain sent', {
       id: entry.meta.id,
       commitment: shortHex(entry.meta.commitmentHex),
@@ -672,7 +681,12 @@ export class Keeper {
     const deadline = Date.now() + this.config.confirmTimeoutMs;
     while (Date.now() < deadline) {
       await sleep(this.config.confirmPollMs ?? CONFIRM_POLL_MS);
-      const cd = await getChainData(this.client, this.house);
+      let cd;
+      try {
+        cd = await getChainData(this.client, this.house);
+      } catch {
+        continue; // RPC blip/429 during confirm: keep waiting, don't abort
+      }
       if (cd) {
         if (cd.active && cd.commitment.equals(entry.chain.commitment)) {
           log.info('CommitChain confirmed: chain active', { id: entry.meta.id });
@@ -750,7 +764,12 @@ export class Keeper {
       const deadline = Date.now() + this.config.confirmTimeoutMs;
       while (Date.now() < deadline) {
         await sleep(this.config.confirmPollMs ?? CONFIRM_POLL_MS);
-        const c = await getChainCommitment(this.client, this.house);
+        let c;
+        try {
+          c = await getChainCommitment(this.client, this.house);
+        } catch {
+          continue; // RPC blip/429 during confirm: keep waiting
+        }
         if (c && c.equals(revealBuf)) {
           return this._revealConfirmed(entry, sync, pending);
         }
@@ -1010,9 +1029,11 @@ export class Keeper {
         await sleep(this.config.pollMs);
       } catch (err) {
         this.health = { ...this.health, ok: false, updatedAt: new Date().toISOString() };
+        const rateLimited = /429/.test(err.message ?? '');
+        if (rateLimited) backoffMs = Math.max(backoffMs, 30000);
         log.error('keeper cycle failed; backing off', { error: err.message, backoffMs });
         await sleep(backoffMs);
-        backoffMs = Math.min(backoffMs * 2, 30000);
+        backoffMs = Math.min(backoffMs * 2, 120000);
       }
     }
     log.info('keeper loop stopped');
