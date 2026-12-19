@@ -74,10 +74,63 @@ export function buildRevealBody(nonce, reveal32) {
     .endCell();
 }
 
+// Public RPC tiers (toncenter/onfinality without a key) allow ~1 req/s per
+// IP, and Railway egress IPs are shared — unthrottled bursts 429 instantly
+// and the keeper can never commit/reveal. Serialize every HTTP request
+// through a min-interval gate and retry 429/5xx with backoff inside the
+// adapter, so a rate-limited call eventually lands instead of failing the
+// whole cycle.
+const RPC_MIN_INTERVAL_MS = 1200;
+let rpcChain = Promise.resolve();
+let rpcLastStart = 0;
+function throttledAdapter(config) {
+  const run = async () => {
+    const wait = rpcLastStart + RPC_MIN_INTERVAL_MS - Date.now();
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    rpcLastStart = Date.now();
+    let lastErr;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        const res = await fetch(config.url, {
+          method: (config.method ?? 'post').toUpperCase(),
+          headers: config.headers ?? {},
+          body: config.data,
+        });
+        const text = await res.text();
+        let data;
+        try { data = JSON.parse(text); } catch { data = text; }
+        if (res.status === 429 || res.status >= 500) {
+          lastErr = new Error(`Request failed with status code ${res.status}`);
+          lastErr.response = { status: res.status, data };
+          await new Promise((r) => setTimeout(r, 5000 * (attempt + 1)));
+          rpcLastStart = Date.now();
+          continue;
+        }
+        if (res.status >= 400) {
+          const err = new Error(`Request failed with status code ${res.status}`);
+          err.response = { status: res.status, data };
+          throw err;
+        }
+        return { data, status: res.status, statusText: res.statusText, headers: {}, config };
+      } catch (err) {
+        if (err.response) throw err;
+        lastErr = err;
+        await new Promise((r) => setTimeout(r, 3000 * (attempt + 1)));
+        rpcLastStart = Date.now();
+      }
+    }
+    throw lastErr;
+  };
+  const result = rpcChain.then(run, run);
+  rpcChain = result.catch(() => {});
+  return result;
+}
+
 export function createClient(config) {
   return new TonClient({
     endpoint: config.rpcEndpoint,
     apiKey: config.toncenterApiKey ?? undefined,
+    httpAdapter: throttledAdapter,
   });
 }
 
