@@ -110,3 +110,14 @@ test('loadState refuses wrong key / corrupt file instead of starting over', () =
   // File left untouched for manual recovery.
   assert.equal(readFileSync(path, 'utf8'), 'not json{');
 });
+
+test('decryptState refuses truncated tag / wrong iv length', () => {
+  const k = key();
+  const fileObj = encryptState(sampleState(), k);
+  const shortTag = { ...fileObj, tag: Buffer.alloc(8).toString('base64') };
+  assert.throws(() => decryptState(shortTag, k), /malformed iv\/tag/);
+  const shortIv = { ...fileObj, iv: Buffer.alloc(8).toString('base64') };
+  assert.throws(() => decryptState(shortIv, k), /malformed iv\/tag/);
+  // Untouched file still decrypts.
+  assert.equal(decryptState(fileObj, k).version, 1);
+});

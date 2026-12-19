@@ -5,12 +5,16 @@
 // and may be logged truncated. Callers are responsible; this module also
 // scrubs obviously-named secret fields as a second line of defence.
 
-const SECRET_FIELD = /mnemonic|secret|private|chain_?key|reveal_?value|seed/i;
+// Substring match for unmistakable secret names, plus exact-name match
+// for short ones ('reveal', 'seed', 'token') so safe counters like
+// revealsLeft / revealIndex / nextReveals stay visible in logs.
+const SECRET_FIELD = /mnemonic|secret|private|chain_?key|reveal_?value|player_?seed|api_?key/i;
+const SECRET_FIELD_EXACT = /^(reveal|seed|token|password|auth)$/i;
 
 function scrub(fields) {
   const out = {};
   for (const [k, v] of Object.entries(fields ?? {})) {
-    out[k] = SECRET_FIELD.test(k) ? '[redacted]' : v;
+    out[k] = SECRET_FIELD.test(k) || SECRET_FIELD_EXACT.test(k) ? '[redacted]' : v;
   }
   return out;
 }

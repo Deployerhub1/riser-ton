@@ -47,11 +47,11 @@ const goodEnv = {
   KEEPER_MNEMONIC: Array(24).fill('word').join(' '),
 };
 
-test('config: defaults are testnet + toncenter + chain 50000/rotate 500, msg >= 0.02', () => {
+test('config: defaults are testnet + toncenter + chain 10000/rotate 500, msg >= 0.02', () => {
   const c = loadConfig({ ...goodEnv });
   assert.equal(c.network, 'testnet');
   assert.equal(c.rpcEndpoint, 'https://testnet.toncenter.com/api/v2/jsonRPC');
-  assert.equal(c.chainLength, 50000);
+  assert.equal(c.chainLength, 10000);
   assert.equal(c.rotateBelow, 500);
   assert.equal(MIN_MSG_VALUE_TON, 0.02);
   assert.ok(c.msgValueTon >= MIN_MSG_VALUE_TON);
@@ -267,4 +267,9 @@ test('sendToHouse caches seqno across sends and drops it on send error', async (
   await assert.rejects(() => sendToHouse(null, keeper, config, body), /429/);
   await sendToHouse(null, keeper, config, body);
   assert.equal(seqnoCalls, 2); // error invalidated the cache: re-read
+});
+
+test('config: chain length capped at 100000 (contract cap)', () => {
+  assert.throws(() => loadConfig({ ...goodEnv, KEEPER_CHAIN_LENGTH: '100001' }), /KEEPER_CHAIN_LENGTH/);
+  assert.equal(loadConfig({ ...goodEnv, KEEPER_CHAIN_LENGTH: '1000', KEEPER_ROTATE_BELOW: '100' }).chainLength, 1000);
 });

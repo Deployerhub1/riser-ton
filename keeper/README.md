@@ -4,12 +4,16 @@ Settles pending Covenant Floor entries by revealing links from a
 pre-committed hash chain. **No Fortuna, no VRF oracle.** The keeper commits
 a chain commitment to the house contract up front; every entry is then
 settled by the next link, which was fixed before the entry was created.
-The keeper cannot choose or bias an outcome — its only power is
-*withholding* a reveal (liveness) — and withholding is expensive for the
-house: after 600s anyone can `TimeoutSettle` a stuck entry (link not
-consumed). What that costs depends on the entry kind (v4):
+The keeper cannot change an outcome after seeing a bet, and withholding a
+reveal is expensive for the house: after an entry's deadline (600s plus
+15s per entry queued ahead of it) anyone can `TimeoutSettle` it (link not
+consumed). **But the keeper knows every future link** — a compromised
+keeper/Railway account can predict and win future rounds by betting with a
+ground seed from a fresh wallet. The contract bars the keeper wallet
+itself from playing/entering and lottery closing is owner-only; the rest
+is monitoring + rotation. See ../RANDOMNESS-SECURITY.md. What that costs depends on the entry kind (v4):
 
-| kind | entry | 600s timeout |
+| kind | entry | deadline timeout |
 |---|---|---|
 | 0 `single` | a `Play` round (games 0–6) | player paid the round's **max payout** |
 | 1 `session` | one reveal-needing step of an interactive session (games 7–11) | player paid the session's **reserved max payout** |
@@ -75,7 +79,7 @@ Safety behaviours:
 - Secrets (mnemonic, chain key, unrevealed links) are never logged. Reveal
   values are never logged at all, even after confirmation. Reveal logs are
   kind-aware (kind/sessionId/action/arg/deadline/seconds-to-timeout) and
-  the keeper warns when the head entry is within 120s of its 600s timeout,
+  the keeper warns when the head entry is within 120s of its deadline,
   naming the per-kind consequence. An unknown future kind is warned about
   once and still revealed FIFO.
 
@@ -103,7 +107,7 @@ down offline, fund ~1 TON, and put the words only in the Railway env var.
 | `TON_RPC_ENDPOINT` | | toncenter for network | JSON-RPC endpoint override |
 | `TONCENTER_API_KEY` | strongly recommended | — | raises the toncenter rate ceiling; with a key + toncenter endpoint the RPC gate auto-shrinks 1200ms → 250ms (see Reveal latency). Get a free key at toncenter.com |
 | `KEEPER_DRY_RUN` | | — | `1` = print actions, send nothing (chain still generated + persisted encrypted, so a later real run commits the same chain) |
-| `KEEPER_CHAIN_LENGTH` | | `50000` | reveals per chain (single rounds + session steps + lottery draws) |
+| `KEEPER_CHAIN_LENGTH` | | `10000` | reveals per chain (single rounds + session steps + lottery draws); shorter = smaller leak window, max 100000 |
 | `KEEPER_ROTATE_BELOW` | | `500` | prepare/commit next chain below this many reveals |
 | `KEEPER_POLL_MS` | | `3000` | idle poll period (one `chainData` read per cycle ≈ 20 req/min) |
 | `KEEPER_FAST_POLL_MS` | | `1500` | poll period while hot (pending seen / reveal sent within the hot window) |
@@ -124,7 +128,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 
 Back the chain key up offline with the mnemonic. **Losing the chain file or
 its key while a chain is live means pending entries cannot be revealed**
-(single/session entries timeout-settle at max payout after 600s, a lottery
+(single/session entries timeout-settle at max payout after their deadline, a lottery
 draw reopens; the owner can force-rotate the chain
 when nothing is pending — see playbook).
 
@@ -196,7 +200,7 @@ nextChainQueued, unknownNextChain, network, dryRun, unknownChain, updatedAt }`
 or `pendingOf` is unavailable — reveals are unaffected either way).
 `headKind`/`headDeadline`/`secondsToHeadTimeout` describe the oldest
 pending entry (null when nothing is pending; seconds can go negative once
-the 600s deadline has passed). `nextChainQueued` is true while a next
+the deadline has passed). `nextChainQueued` is true while a next
 chain is queued on-chain awaiting activation.
 
 ## Deploy on Railway
@@ -224,19 +228,20 @@ owner-or-keeper). At deploy, keeper = owner, so this step is required before
 the bot can settle anything. From the **owner wallet** on the house desk, run
 **SetKeeper** (op `0x5249530C`, body `{keeper:address}`) with the keeper
 wallet address printed in the keeper's startup log (`keeperWallet`). The
-keeper address cannot be the owner, house, token, or house jetton wallet.
+keeper address cannot be the house, token, or house jetton wallet
+(setting it back to the owner is allowed for manual recovery).
 Verify the house `keeper()` getter returns that address; the keeper also
 warns in logs if it doesn't match. Until SetKeeper is done, reveals bounce
 and the keeper retries — no funds are lost (messages bounce), but rounds
-timeout-settle after 600s (max payout / lottery reopen), so do this
+timeout-settle after their deadline (max payout / lottery reopen), so do this
 before opening play.
 
 ## Rotation (normal operation)
 
 Automatic: below 500 reveals the next chain is generated, persisted, and
 committed; the contract queues it (`nextChainQueued: true` in `/health`)
-and activates it at exhaustion. Nothing to do. A 50,000-link chain covers
-50,000 settled entries across single rounds, session steps and lottery
+and activates it at exhaustion. Nothing to do. A 10,000-link chain covers
+10,000 settled entries across single rounds, session steps and lottery
 draws.
 
 ## Incident playbook
@@ -244,7 +249,7 @@ draws.
 **Keeper down / pending entries stuck** — check `/health`
 (`pendingByKind`, `headKind`, `secondsToHeadTimeout`) and logs; check
 keeper wallet balance (top up ~1 TON); check RPC 429s (set
-`TONCENTER_API_KEY`). After 600s anyone can `TimeoutSettle` a stuck entry:
+`TONCENTER_API_KEY`). After an entry's deadline anyone can `TimeoutSettle` it:
 single rounds and session steps pay **max payout** (house fault), a
 lottery draw **reopens** with entries/pot intact. Downtime therefore
 costs real money on games/sessions; the keeper settles the backlog FIFO
@@ -253,7 +258,7 @@ when it returns, and timeout-settled entries don't consume links.
 **Chain file lost or key lost** — the on-chain chain is orphaned; nobody can
 reveal for it. Keeper logs `unknown-onchain-chain` and refuses to overwrite.
 Options: (a) restore file/key from backup and restart; (b) wait for pending
-entries to timeout-settle (600s; max payout / lottery reopen), then owner
+entries to timeout-settle (deadline; max payout / lottery reopen), then owner
 sends `CommitChain`
 with the trailing **force** bit (owner-only, nothing pending) to replace the
 orphaned chain — or simply let the keeper commit fresh once nothing is
@@ -269,7 +274,7 @@ settlements are predictable and the float is gone:
    (fresh volume path), update env (`KEEPER_MNEMONIC`, `KEEPER_CHAIN_KEY`).
 5. Restart: keeper generates + commits a fresh chain. Pending rounds under
    the leaked chain cannot be force-rotated until they settle/timeout
-   (600s; max payout / lottery reopen) — announce the pause and do not let
+   (deadline; max payout / lottery reopen) — announce the pause and do not let
    new entries be created against a leaked chain.
 
 **Wrong house/network env** — keeper logs house + network + wallet at startup;
@@ -288,7 +293,7 @@ settlements are predictable and the float is gone:
   step or lottery draw, one FIFO queue; `H(reveal) == commitment` or
   rejected without consuming the link. Attach ≥ 0.02 TON.
 - `TimeoutSettle` op `0x5249530B` `{queryId:uint64}`, anyone after the
-  entry's 600s deadline; link not consumed. Single: max payout to the
+  entry's deadline (600s + 15s/entry queued ahead); link not consumed. Single: max payout to the
   player. Session: session reserved max payout to the player. Lottery:
   round reopens (entries/pot intact). This keeper never sends it.
 - `SetKeeper` op `0x5249530C` `{keeper:address}`, owner-only; keeper is the
@@ -304,9 +309,14 @@ settlements are predictable and the float is gone:
   reveal-needing session steps and `CloseLottery` all require
   `revealsLeft > pendingCount`, so every pending entry owns a reserved link.
 - Beta mixes the player's `playerSeed` with the reveal on-chain (per-kind
-  layouts in `contract/wrappers/opcodes.ts`), so neither keeper nor player
-  alone controls the outcome; the keeper never needs the seed and cannot
-  predict an entry's beta before it is created.
+  layouts in `contract/wrappers/opcodes.ts`), so the house cannot change
+  or grind an outcome after seeing a bet. The keeper never needs the seed
+  — but it does know future links, so it *can* predict an entry's beta
+  once the bet (and its public seed) lands, and could win by betting
+  itself with a ground seed. That trust is documented in
+  ../RANDOMNESS-SECURITY.md; the contract bars the keeper wallet from
+  Play/StartSession/LotteryEnter (error 143) and CloseLottery is
+  owner-only.
 
 ## Layout
 

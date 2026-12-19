@@ -67,7 +67,9 @@ tolk 1.5
 //       beta = hash(cell(reveal:uint256, playerSeed:uint256,
 //                        player:address, nonce:uint64,
 //                        game:uint8, choice:uint16))
-//     If the keeper never reveals within 600s, ANYONE can TimeoutSettle
+//     If the keeper never reveals by an entry's deadline (600s plus a
+//     per-queued-entry grace, see PENDING_QUEUE_GRACE), ANYONE can
+//     TimeoutSettle
 //     the round: the player is paid the round's max payout from the
 //     reserved bank (house fault, no loss split) and the chain link is
 //     NOT consumed — the next pending round uses the same link.
@@ -131,6 +133,8 @@ const E_NO_ENTRIES:       int = 138;   // close with zero scrolls entered
 const E_BAD_MODE:         int = 139;   // lottery entry mode / tithe size
 const E_TOO_MANY_ENTRIES: int = 140;   // lottery entry cap for the round
 const E_NOT_ABANDONED:    int = 141;   // CloseAbandoned before player deadline
+const E_QUEUE_FULL:       int = 142;   // pending queue at MAX_PENDING (single/lottery/start)
+const E_KEEPER_CANNOT_PLAY: int = 143; // keeper wallet may not play/enter (it knows future links)
 
 // ===== Constants =====
 // Raw jetton units, 9 decimals assumed (1 token = 1_000_000_000).
@@ -144,7 +148,18 @@ const REFUND_RESERVE: coins = ton("0.05");  // refund never dips house TON below
 const JETTON_MSG_TON: coins = ton("0.02");  // attached to a withdraw/bank jetton transfer
 const DEAD_MSG_TON:   coins = ton("0.01");  // attached to a dead-wallet burn transfer
 const TON_RESERVE:    coins = ton("0.1");   // house TON floor for OwnerWithdrawTon
-const PENDING_TTL:    int = 600;            // seconds until TimeoutSettle opens
+const PENDING_TTL:    int = 600;            // base seconds until TimeoutSettle opens
+// Queue grace: an entry enqueued behind k others gets k * this many
+// extra seconds. Without it, flooding the FIFO with cheap rounds makes
+// tail entries pass their 600s deadline while an honest keeper is still
+// draining the head — and TimeoutSettle pays MAX payout, so a flood
+// could drain the reserved bank. 15s/entry is far above honest keeper
+// throughput (one confirmed reveal per few seconds), so a live keeper
+// always drains before any deadline; a dead keeper still pays max,
+// just later for entries that queued behind others.
+const PENDING_QUEUE_GRACE: int = 15;        // extra deadline seconds per queued entry ahead
+const MAX_PENDING:    int = 512;            // cap on queued single/lottery/start entries
+const MAX_CHAIN_REVEALS: int = 100000;      // CommitChain length cap (rotation cannot be parked forever)
 // Dead-burn batching: transfer accrued deadPending only once it reaches
 // 10,000 RISER = 10_000 * 10^9 raw units (owner FlushDead forces it).
 const DEAD_FLUSH_THRESHOLD: coins = 10000000000000;
@@ -260,7 +275,7 @@ struct (0x52495317) LotteryEnter {
     scrolls:    uint64
     mode:       uint8       // 0 pay vault, 1 burn vault, 2 faith, 3 tithe scrolls
 }
-struct (0x52495318) CloseLottery        { } // owner or keeper; queues draw reveal
+struct (0x52495318) CloseLottery        { } // owner only; queues draw reveal
 
 // TEP-74 inbound: sent by houseJettonWallet after a jetton transfer to us.
 //   0x7362d09c queryId:uint64 amount:coins sender:address forwardPayload
@@ -1423,7 +1438,10 @@ fun enqueuePending(cnt: Counters, maps: Maps, chain: Chain, player: address,
         game: game,
         choice: choice,
         picks: picks,
-        deadline: blockchain.now() + PENDING_TTL,
+        // Deadline scales with queue position (see PENDING_QUEUE_GRACE):
+        // cnt.pendingCount is the number of entries ahead of this one.
+        deadline: blockchain.now() + PENDING_TTL
+            + cnt.pendingCount * PENDING_QUEUE_GRACE,
         extra: PendingExtra {
             playerSeed: playerSeed,
             attached: attached,
@@ -1651,7 +1669,8 @@ fun onInternalMessage(in: InMessage) {
         val reveals = body.loadUint(32);
         var force = false;
         if (body.remainingBitsCount() >= 1) { force = body.loadBool(); }
-        assert (commitment != 0 && reveals > 0) throw E_BAD_CHAIN;
+        assert (commitment != 0 && reveals > 0 && reveals <= MAX_CHAIN_REVEALS)
+            throw E_BAD_CHAIN;
         if (force) {
             assert (sender == s.owner) throw E_NOT_OWNER;
             assert (cnt.pendingCount == 0) throw E_RESERVED;
@@ -1692,6 +1711,12 @@ fun onInternalMessage(in: InMessage) {
 
     // --- Play a game: escrow stake, reserve one chain link ---
     if (op == 0x52495305) {
+        // The keeper knows every future link; its wallet must never bet.
+        // (This stops the bot wallet itself — chain-secret holders using
+        // a fresh wallet remain a trust/monitoring matter, see
+        // RANDOMNESS-SECURITY.md.)
+        assert (sender != s.keeper) throw E_KEEPER_CANNOT_PLAY;
+        assert (cnt.pendingCount < MAX_PENDING) throw E_QUEUE_FULL;
         assert (cfg.tokenSet) throw E_TOKEN_NOT_SET;
         assert (cfg.walletSet) throw E_WALLET_NOT_SET;
         assert (in.valueCoins >= MIN_PLAY_TON) throw E_TOO_LITTLE_TON;
@@ -2272,6 +2297,8 @@ fun onInternalMessage(in: InMessage) {
     // per pick), other games queue a deal step (hi-lo deal shows the
     // first card). Optional trailing arg:uint16 = mines mine count.
     if (op == 0x5249530E) {                           // StartSession
+        assert (sender != s.keeper) throw E_KEEPER_CANNOT_PLAY;
+        assert (cnt.pendingCount < MAX_PENDING) throw E_QUEUE_FULL;
         assert (cfg.tokenSet) throw E_TOKEN_NOT_SET;
         assert (cfg.walletSet) throw E_WALLET_NOT_SET;
         assert (in.valueCoins >= MIN_PLAY_TON) throw E_TOO_LITTLE_TON;
@@ -2676,6 +2703,9 @@ fun onInternalMessage(in: InMessage) {
         return;
     }
     if (op == 0x52495317) {                           // LotteryEnter
+        // No player seed in the draw: whoever knows the next link can
+        // compute the winner for any entry size. Keeper wallet barred.
+        assert (sender != s.keeper) throw E_KEEPER_CANNOT_PLAY;
         val scrolls = body.loadUint(64);
         val mode = body.loadUint(8);
         assert (scrolls > 0) throw E_ZERO_AMOUNT;
@@ -2748,7 +2778,10 @@ fun onInternalMessage(in: InMessage) {
         return;
     }
     if (op == 0x52495318) {                           // CloseLottery
-        assert (sender == s.owner || sender == s.keeper) throw E_NOT_KEEPER;
+        // Owner only (not keeper): the keeper knows the draw link, so a
+        // compromised keeper must not choose the close moment / total.
+        assert (sender == s.owner) throw E_NOT_OWNER;
+        assert (cnt.pendingCount < MAX_PENDING) throw E_QUEUE_FULL;
         assert (in.valueCoins >= MIN_PLAY_TON) throw E_TOO_LITTLE_TON;
         assert (chapel.lotteryState == 0) throw E_LOTTERY_CLOSED;
         assert (chapel.lotteryTotalScrolls > 0) throw E_NO_ENTRIES;

@@ -86,10 +86,14 @@ export function loadConfig(env = process.env) {
     );
   }
 
-  // v4 defaults: one chain covers 50,000 reveals across single rounds,
-  // session steps and lottery draws; start rotation with 500 links left
-  // so the next chain is queued well before exhaustion.
-  const chainLength = intEnv(env, 'KEEPER_CHAIN_LENGTH', 50000, { min: 10, max: 1_000_000 });
+  // One chain covers 10,000 reveals across single rounds, session steps
+  // and lottery draws; start rotation with 500 links left so the next
+  // chain is queued well before exhaustion. Length is deliberately
+  // capped at 100,000 (matching the contract cap): every stored
+  // link is a future settlement anyone holding the chain file + key can
+  // predict, so a shorter chain shrinks the leak window; rotation is
+  // automatic and costs one CommitChain message.
+  const chainLength = intEnv(env, 'KEEPER_CHAIN_LENGTH', 10000, { min: 10, max: 100000 });
   const rotateBelow = intEnv(env, 'KEEPER_ROTATE_BELOW', 500, { min: 1 });
   if (rotateBelow >= chainLength) {
     throw new Error('KEEPER_ROTATE_BELOW must be smaller than KEEPER_CHAIN_LENGTH');

@@ -291,7 +291,7 @@ async function setup({ fundBank = 100_000_000n * TOK, deposit = 10_000_000n * TO
   ctx.lotteryEnter = (scrolls, mode, via = player) =>
     ctx.send(via, toNano('0.05'), beginCell().storeUint(OP.LotteryEnter, 32)
       .storeUint(scrolls, 64).storeUint(mode, 8).endCell());
-  ctx.closeLottery = (via = keeper) =>
+  ctx.closeLottery = (via = owner) =>
     ctx.send(via, toNano('0.005'), beginCell().storeUint(OP.CloseLottery, 32).endCell());
   ctx.timeoutHead = async (via = player) => {
     const cd = await ctx.chainData();
@@ -1119,7 +1119,8 @@ test('holy lottery: all entry modes, close, draw pays 90% and carries 10%', asyn
   assert.equal(lot.entryCount, 2);
   assert.equal(lot.pot, 5n * 10_000_000n + 10n * 10_000_000n); // tithe + pay only
   assert.equal(await c.num('deadPending'), 5n * 10_000_000n);
-  c.fails(await c.closeLottery(c.player), 119); // owner/keeper only
+  c.fails(await c.closeLottery(c.player), 100); // owner only
+  c.fails(await c.closeLottery(c.keeper), 100); // keeper knows the draw link: barred from closing
   // predict winner from documented draw beta
   const reveal = await c.upcomingReveal();
   const beta = lotteryBetaFor({ reveal, round: lot.round, totalScrolls: lot.totalScrolls });
@@ -1192,4 +1193,43 @@ test('houseData v4 appended fields and sessionOf encoding', async () => {
     for (let i = 0; i < 52; i++) if ((sess.dealtMask >> BigInt(i)) & 1n) maskCount++;
     assert.equal(maskCount, dealt.length);
   }
+});
+
+// ---------- randomness security (audit Dec 19, 2026) ----------
+test('security: queue-grace deadline, keeper cannot play/enter, chain length cap', async () => {
+  const c = await setup();
+  const pendingOf = async (q) => {
+    const st = await c.get('pendingOf', [{ type: 'int', value: BigInt(q) }]);
+    return {
+      found: st.readBoolean(), player: st.readAddressOpt(), stake: st.readBigNumber(),
+      game: st.readNumber(), choice: st.readNumber(), deadline: st.readBigNumber(),
+    };
+  };
+  // Keeper wallet knows every future link: barred from betting/entering.
+  c.fails(await c.playSingle(0, 0, 10n * TOK, 42n, c.keeper), 143);
+  c.fails(await c.start(GAME.Mines, 10n * TOK, 42n, c.keeper), 143);
+  c.fails(await c.lotteryEnter(1, 0, c.keeper), 143);
+  // Flood defence: entry behind k others gets 600 + 15k seconds, so a
+  // tail entry cannot timeout-claim max payout while an honest keeper
+  // is still draining the head of a flooded queue.
+  const now = c.blockchain.now;
+  c.ok(await c.playSingle(0, 0, 10n * TOK, 1001n));
+  c.ok(await c.playSingle(0, 0, 10n * TOK, 1002n, c.player2));
+  c.ok(await c.playSingle(0, 0, 10n * TOK, 1003n));
+  const p1 = await pendingOf(1);
+  const p2 = await pendingOf(2);
+  const p3 = await pendingOf(3);
+  assert.equal(p1.deadline, BigInt(now + 600));
+  assert.equal(p2.deadline, BigInt(now + 615));
+  assert.equal(p3.deadline, BigInt(now + 630));
+  // At the old flat deadline the tail entries are NOT yet claimable.
+  c.blockchain.now = now + 601;
+  const timeout = (q) => c.send(c.owner, toNano('0.01'),
+    beginCell().storeUint(OP.TimeoutSettle, 32).storeUint(q, 64).endCell());
+  c.fails(await timeout(3), 113); // too early: queue grace applies
+  c.ok(await timeout(1)); // head past its own deadline: max payout
+  // CommitChain length cap: rotation cannot be parked with a huge chain.
+  c.fails(await c.send(c.keeper, toNano('0.05'),
+    beginCell().storeUint(OP.CommitChain, 32).storeUint(12345n, 256)
+      .storeUint(100001, 32).endCell()), 122);
 });

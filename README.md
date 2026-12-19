@@ -9,21 +9,24 @@ Game token: RISER Jetton (TEP-74, 9 decimals), set on the house by the
 owner (token correctable until the house jetton wallet is set, then locked;
 launchpad RISER later for mainnet, test RISER on testnet).
 
-How fairness works, plainly: the keeper commits a chain of 50,000 hashes
+How fairness works, plainly: the keeper commits a chain of 10,000 hashes
 on-chain before any round. Each round the player's wallet mixes in a fresh
 seed; the keeper reveals the next link; the contract checks the reveal
 hashes to the commitment and derives the outcome from reveal + player seed.
-The house cannot change or grind outcomes (the player seed does not exist
-when the chain is committed), and if the keeper does not reveal within
-10 minutes anyone can settle the round at max payout. Every round can be
-verified by anyone from the reveal, seed, and commitment shown in the app.
+The house cannot change or grind an outcome after seeing a bet (the player
+seed does not exist when the chain is committed), and if the keeper does
+not reveal by the round's deadline (10 minutes plus queue grace) anyone
+can settle the round at max payout. Every round can be verified by anyone
+from the reveal, seed, and commitment shown in the app. The keeper does
+know future links and must be trusted not to bet or collude — see
+RANDOMNESS-SECURITY.md for the full audit and residual trust.
 
 - `app/` — Vite React frontend, TON Connect wallet, verify panel, chain
   status. Build: `cd app && npm install && npm run build`. Env:
   VITE_TON_NETWORK, VITE_HOUSE_ADDRESS, VITE_OWNER_ADDRESS.
 - `contract/` — Tolk CovenantHouse v5 (code hash
-  `A83A1BE8CC3B264B076D7C67F2DCB8ECF5D451EE7BD5EF977D1D0564F7E2A142`),
-  sandbox tests 61/61, print-only deploy script. Predicted testnet house
+  `D9E2DD327B9D053726D2CF26F59E0F10F52B4DD330B066CC7225D4E6FE33482B`),
+  sandbox tests 62/62, print-only deploy script. Predicted testnet house
   (owner=keeper 0QCV3K0pACeXF2KtrPRxVJ21ZHG2-zrCHWr51WpFdOZI7jK3):
   `0QAQJAMFGdyNHjrHrvwrw5uRae9IrOR3gdnYn8duTeHFiKhQ` (not yet deployed).
   The app embeds this exact code (`app/scripts/embed-house.mjs`), and
@@ -67,15 +70,15 @@ Deploy order (owner wallet signs; keeper is a low-balance bot wallet):
 2. SetKeeper to the keeper bot wallet; start keeper; it commits chain #1.
 3. SetToken (RISER Jetton) -> read get_wallet_address(house) ->
    SetHouseJettonWallet -> SetDeadWallet -> fund bank.
-4. Set `VITE_HOUSE_ADDRESS=0QAQJAMFGdyNHjrHrvwrw5uRae9IrOR3gdnYn8duTeHFiKhQ`
+4. Set `VITE_HOUSE_ADDRESS=0QCtkw4VVFeXe6FaxgW1sCpIKrrzvz_x9CtKK0VJHSngvWM8`
    (the predicted v5 testnet house above; use the actual deployed
    address if the owner differs), deploy app (Vercel).
-5. Audit before mainnet value. Keeper downtime past 10 min pays players
-   max payout — monitor keeper /health.
+5. Audit before mainnet value (RANDOMNESS-SECURITY.md). Keeper downtime
+   past an entry's deadline pays players max payout — monitor keeper /health.
 
 Testnet: owner 0QCV3K0pACeXF2KtrPRxVJ21ZHG2-zrCHWr51WpFdOZI7jK3;
-v5 house predicted 0QAQJAMFGdyNHjrHrvwrw5uRae9IrOR3gdnYn8duTeHFiKhQ
-(not yet deployed; v4 predicted
+current-code house predicted 0QCtkw4VVFeXe6FaxgW1sCpIKrrzvz_x9CtKK0VJHSngvWM8
+(not yet deployed; previous-code live house 0QAQJAMFGdyNHjrHrvwrw5uRae9IrOR3gdnYn8duTeHFiKhQ; v4 predicted
 0QCWoF5pHxSAxqIK0ciqD7IK1YJU1ZFicMq853RIJt_OgbIc and v3
 0QBaB49fcw_zwxRPfww9LqptT5HAH4yEYBicpFifOLHzPOwy were superseded
 before deploy). Old houses abandoned: v1
@@ -86,7 +89,7 @@ abandoning). Mainnet owner UQA6edzzStY7scTPMoDLhFM9DiZKkeIviXmUtaZbMwuykCIk;
 recompute mainnet house for v5 code before mainnet.
 
 
-House v5 testnet (predicted, not yet deployed): 0QAQJAMFGdyNHjrHrvwrw5uRae9IrOR3gdnYn8duTeHFiKhQ
+House testnet current code (predicted, not yet deployed): 0QCtkw4VVFeXe6FaxgW1sCpIKrrzvz_x9CtKK0VJHSngvWM8 — live previous-code house: 0QAQJAMFGdyNHjrHrvwrw5uRae9IrOR3gdnYn8duTeHFiKhQ
 
 ## RTP: v4 vs JUI vs v5
 

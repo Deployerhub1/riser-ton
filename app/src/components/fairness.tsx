@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Address } from "@ton/core";
 import { Panel, Pill } from "@/components/ui";
-import { checkBeta, checkReveal, parseUint256Hex, shortHex } from "@/lib/fairness";
+import { checkBeta, checkRevealAncestry, parseUint256Hex, shortHex } from "@/lib/fairness";
 import { useFloor } from "@/lib/floor-store";
 
 /** Reveals left in the fairness chain, or the preparing state. */
@@ -45,12 +45,14 @@ export function FairnessExplainer() {
           its secret after seeing your bet.
         </li>
         <li>
-          Your seed and the house reveal are mixed together to decide the round. Neither side
-          alone can steer the result, and the table shows the check for every settled round.
+          Your seed and the house reveal are mixed together to decide the round. The house
+          cannot swap or grind its secret after seeing your bet, and the table shows the check
+          for every settled round.
         </li>
         <li>
-          If the house does not reveal within 10 minutes, the round does not hang: anyone can
-          settle it, and it pays the maximum payout for that bet, straight into your vault.
+          If the house does not reveal by the round's deadline (10 minutes, plus a little extra
+          for every round queued ahead of yours), the round does not hang: anyone can settle it,
+          and it pays the maximum payout for that bet, straight into your vault.
         </li>
       </ol>
       <p className="mt-3 text-sm leading-relaxed text-muted">
@@ -86,7 +88,7 @@ export function VerifyPanel() {
   const seed = parseUint256Hex(verification.playerSeed);
   const beta = parseUint256Hex(verification.beta);
   const revealOk =
-    commitment != null && reveal != null ? checkReveal(commitment, reveal) : null;
+    commitment != null && reveal != null ? checkRevealAncestry(commitment, reveal) : null;
   let betaOk: boolean | null = null;
   if (beta != null && reveal != null && seed != null && verification.player) {
     try {
@@ -121,10 +123,10 @@ export function VerifyPanel() {
           <VerifyRow label="Round beta (reveal + your seed + round details)" value={verification.beta} />
           <p className="text-xs leading-relaxed text-muted">
             {revealOk == null
-              ? "The commitment from before the reveal was not captured on this device, so that half of the check cannot be shown here."
-              : revealOk
+              ? "The commitment captured on this device is not an earlier link of this reveal's chain (it may have been read after the reveal, or from the previous chain), so that half of the check cannot be shown here. The house contract itself only settles a round when the reveal hashes to the live commitment."
+              : revealOk === "direct"
                 ? "✓ Hashing the reveal gives back the commitment that was on-chain before it. The house secret was locked in before you played."
-                : "✗ Hashing the reveal does not give back the commitment captured before it. Do not trust this round — tell the house."}
+                : "✓ Hashing the reveal back through the chain reaches the commitment captured before you played — rounds ahead of yours in the queue used the links in between. The house secret was locked in before you played."}
           </p>
           <p className="text-xs leading-relaxed text-muted">
             {betaOk == null
@@ -238,7 +240,7 @@ export function SessionVerifyPanel({
   const reveal = parseUint256Hex(revealHex);
   const seed = parseUint256Hex(seedHex);
   const commitment = parseUint256Hex(proof?.commitmentBefore);
-  const revealOk = commitment != null && reveal != null ? checkReveal(commitment, reveal) : null;
+  const revealOk = commitment != null && reveal != null ? checkRevealAncestry(commitment, reveal) : null;
   let betaOk: boolean | null = null;
   if (beta != null && reveal != null && seed != null && account && session && proof) {
     try {
@@ -260,10 +262,10 @@ export function SessionVerifyPanel({
       <VerifyRow label="Step beta (reveal + your seed + hand details)" value={betaHex} />
       <p className="text-xs leading-relaxed text-muted">
         {revealOk == null
-          ? "The commitment from before this reveal was not captured on this device, so that half of the check cannot be shown here."
-          : revealOk
+          ? "The commitment captured on this device is not an earlier link of this reveal's chain, so that half of the check cannot be shown here. The beta check below is the one for this step."
+          : revealOk === "direct"
             ? "✓ Hashing the reveal gives back the commitment that was on-chain before it. The house secret was locked in before you moved."
-            : "The commitment captured on this device is from an earlier step, so it does not match this reveal. The beta check below is the one for this step."}
+            : "✓ Hashing the reveal back through the chain reaches the commitment captured before you moved — steps ahead of yours in the queue used the links in between."}
       </p>
       <p className="text-xs leading-relaxed text-muted">
         {betaOk == null

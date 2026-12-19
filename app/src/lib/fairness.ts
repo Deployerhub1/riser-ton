@@ -13,7 +13,9 @@ import { Address, beginCell } from "@ton/core";
  * order; the contract only settles a round when H(reveal) equals the
  * commitment on-chain, then the commitment becomes that reveal. The
  * player's seed, made fresh in this browser for every round, mixes
- * into the beta, so neither side alone controls the result.
+ * into the beta, so the house cannot change or grind its secret after
+ * seeing the bet. (The keeper does know future links — it must be
+ * trusted not to bet or collude; see RANDOMNESS-SECURITY.md.)
  */
 
 /** A fresh player seed for one round: 256 bits from the browser. */
@@ -72,6 +74,32 @@ export function deriveBeta(
 /** True when hashing the reveal gives back the commitment from before it. */
 export function checkReveal(commitment: bigint, reveal: bigint): boolean {
   return chainHash(reveal) === commitment;
+}
+
+/**
+ * How a commitment captured before a round relates to its reveal.
+ * Rounds settle FIFO, so when other rounds were ahead in the queue the
+ * commitment this browser captured is an EARLIER link of the same
+ * chain, not the reveal's immediate predecessor: hashing the reveal
+ * repeatedly walks back through every earlier link and must reach the
+ * captured commitment. 'direct' = immediate predecessor, 'ancestor' =
+ * earlier link of the same chain (queued round — equally proof the
+ * secret was locked in before the bet), null = not reachable within
+ * maxSteps (captured after the reveal, from a previous chain, or not
+ * captured — inconclusive, not proof of tampering; the contract only
+ * settles when H(reveal) equals the live commitment).
+ */
+export function checkRevealAncestry(
+  commitment: bigint,
+  reveal: bigint,
+  maxSteps = 10000,
+): "direct" | "ancestor" | null {
+  let current = reveal;
+  for (let step = 1; step <= maxSteps; step++) {
+    current = chainHash(current);
+    if (current === commitment) return step === 1 ? "direct" : "ancestor";
+  }
+  return null;
 }
 
 /** True when the beta is exactly the reveal + seed + round details hash. */

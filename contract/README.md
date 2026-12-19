@@ -91,7 +91,9 @@ commitment has already advanced past them.
 
 ### Timeout = max payout
 
-`Play` sets `deadline = now + 600` seconds. If the keeper has not revealed
+`Play` sets `deadline = now + 600 + 15 * pendingCount` seconds (queue grace:
+entries behind a flood cannot timeout-claim while an honest keeper drains
+the head; queue capped at 512, error 142). If the keeper has not revealed
 by then, **anyone** can call `TimeoutSettle {queryId}` (the old v2
 `Reclaim` opcode `0x52495306` is kept as an identical alias; the frontend
 should use `TimeoutSettle` `0x5249530B`). The player is paid the round's
@@ -147,7 +149,7 @@ keeps ≥ 0.1 TON in the house.
 | `0x52495315` | DistributeStakerPot | anyone | `{}` fold undistributed staker share into the accumulator |
 | `0x52495316` | Tithe | player | `{paidScrolls:uint64}` ≥5, from vault at 0.01 RISER/scroll |
 | `0x52495317` | LotteryEnter | player | `{scrolls:uint64, mode:uint8}` 0 pay, 1 burn, 2 faith, 3 tithe scrolls |
-| `0x52495318` | CloseLottery | owner or keeper, ≥0.005 TON | `{}` queues the draw reveal |
+| `0x52495318` | CloseLottery | owner only, ≥0.005 TON | `{}` queues the draw reveal (keeper knows the draw link, so it must not choose the close moment) |
 | `0x0f8a7ea5` | JettonTransfer (outbound) | house → house jetton wallet | withdraw payout / dead-wallet burn |
 
 Deposit / fund-bank is a normal jetton transfer to the house address whose
@@ -207,7 +209,8 @@ show that per-pick max instead of refusing at play time.
 At `Play` the stake moves vault → bank (escrow) and the bank must cover the
 sum of max payouts of **all** pending games (`reserved`), so concurrent
 games can never promise more than the bank holds; otherwise the play is
-rejected. `queryId = ++nonce`, deadline `now + 600`, and the pending record
+rejected. `queryId = ++nonce`, deadline `now + 600 + 15 * pendingCount`,
+and the pending record
 stores player, stake, game/choice/picks, `playerSeed`, attached TON,
 maxPayout, deadline and the reserved link's index in the active chain
 (informational — a timeout ahead shifts later rounds onto earlier links;
@@ -293,7 +296,7 @@ Actions (`SessionAction {action, arg, playerSeed}`): 1 hit, 2 stand,
 
 Timeouts, both sides:
 
-- **Keeper no-reveal (600s):** anyone `TimeoutSettle`s the queued step;
+- **Keeper no-reveal (deadline):** anyone `TimeoutSettle`s the queued step;
   the player is paid the session's **reserved max payout** (hi-lo 20×,
   mines 1,000×/23.75×, blackjack/two-seat 5×, hold'em 105× ante,
   heads-up 1.90×), no loss split, attach refunded, chain link **not
@@ -354,7 +357,7 @@ A jetton transfer with the **"RIST"** tag tithes directly from wallet.
 `LotteryEnter {scrolls, mode}`: mode 0 pay vault → pot, 1 burn
 vault → `deadPending` (destroyed on flush, still counts), 2 spend
 faith, 3 spend tithe scrolls. Entries merge per player per round
-(cap 1000 distinct entrants). `CloseLottery` (owner/keeper, attach
+(cap 1000 distinct entrants). `CloseLottery` (owner only, attach
 ≥0.005) queues a draw reveal in the FIFO queue; entries then revert
 (error 137). Draw:
 
@@ -364,7 +367,7 @@ winning scroll = rand(beta, 0, totalScrolls), walked over entries in order
 prize = 90% of pot → winner vault; 10% carries into the next round
 ```
 
-If the keeper misses the 600s draw deadline, `TimeoutSettle` **reopens**
+If the keeper misses the draw deadline, `TimeoutSettle` **reopens**
 the round (entries and pot intact, link not consumed) instead of
 inventing a prize. `lotteryData()` / `lotteryEntry(id)` /
 `lotteryEntryOf(player)` expose round state (stack orders in
@@ -460,16 +463,18 @@ OWNER_ADDRESS=UQ... NETWORK=testnet node scripts/deploy.mjs   # prints address +
 6. Keeper commits the first chain (`CommitChain`, see
    `wrappers/chain.mjs`); play stays rejected (error 120) until a chain is
    active. Pre-commit the next chain before the active one runs low, and
-   reveal every entry promptly (attach ≥0.02 TON) — a missed 600s
-   deadline pays max payout (sessions included).
+   reveal every entry promptly (attach ≥0.02 TON) — a missed deadline
+   pays max payout (sessions included).
 
-v5 code hash (RTP retune; init data unchanged from v4 — owner =
+current code hash (v5 RTP retune + Dec 19, 2026 randomness-security
+patch: queue-grace deadlines, queue cap, keeper cannot play/enter,
+owner-only lottery close, chain-length cap; init data unchanged — owner =
 keeper initially)
-`A83A1BE8CC3B264B076D7C67F2DCB8ECF5D451EE7BD5EF977D1D0564F7E2A142`;
-predicted v5 testnet house for owner = keeper
+`D9E2DD327B9D053726D2CF26F59E0F10F52B4DD330B066CC7225D4E6FE33482B`;
+predicted testnet house for owner = keeper
 `0QCV3K0pACeXF2KtrPRxVJ21ZHG2-zrCHWr51WpFdOZI7jK3` is
-`0QAQJAMFGdyNHjrHrvwrw5uRae9IrOR3gdnYn8duTeHFiKhQ`
-(bounceable `kQAQJAMFGdyNHjrHrvwrw5uRae9IrOR3gdnYn8duTeHFiPWV`).
+`0QCtkw4VVFeXe6FaxgW1sCpIKrrzvz_x9CtKK0VJHSngvWM8` (current code, not yet deployed; live previous-code house `0QAQJAMFGdyNHjrHrvwrw5uRae9IrOR3gdnYn8duTeHFiKhQ`
+(bounceable `kQCtkw4VVFeXe6FaxgW1sCpIKrrzvz_x9CtKK0VJHSngvT75`).
 Superseded builds — do not deploy: v4 hash
 `C5A3A944FE786B06A6CD22ECA51115168DA12EE469DE7B6A8DA50AFD19324D08`,
 predicted house `0QCWoF5pHxSAxqIK0ciqD7IK1YJU1ZFicMq853RIJt_OgbIc`
@@ -496,9 +501,11 @@ paytables/reserves) — the v4 frontend copy/math does not match v5.
   keeper before mainnet value.
 - **Keeper trust and liveness.** The keeper cannot change an outcome after
   committing (the link is bound by the commitment and mixed with the
-  player's seed), but it must keep unrevealed links secret — anyone who
-  learns the next link early can compute beta once a `playerSeed` is
-  public — and it must reveal within 600s or the house pays max payout.
+  player's seed), but it knows every future link: anyone who learns the
+  chain secret can grind a player seed and win future rounds from a fresh
+  wallet (keeper wallet itself is barred from playing, error 143), and it
+  must reveal by each entry's deadline or the house pays max payout.
+  Full audit: ../RANDOMNESS-SECURITY.md.
   While a chain is active, plays keep being accepted even if the keeper
   is down; each times out at max payout, and because timeouts do **not**
   consume links, the freed slot lets the next play in against the same

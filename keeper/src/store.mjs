@@ -19,7 +19,7 @@ import {
   createDecipheriv,
   randomBytes,
 } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync, openSync, fsyncSync, closeSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync, openSync, fsyncSync, closeSync, fchmodSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 const AAD = Buffer.from('riser-ton-keeper-chain-v1', 'utf8');
@@ -56,13 +56,17 @@ export function decryptState(fileObj, key) {
   if (fileObj?.version !== 1 || fileObj?.alg !== 'aes-256-gcm') {
     throw new Error('unrecognised chain file format');
   }
-  const decipher = createDecipheriv(
-    'aes-256-gcm',
-    key,
-    Buffer.from(fileObj.iv, 'base64'),
-  );
+  const iv = Buffer.from(fileObj.iv ?? '', 'base64');
+  const tag = Buffer.from(fileObj.tag ?? '', 'base64');
+  // Exact sizes only: a truncated GCM tag would weaken forgery
+  // resistance, and any other IV size means the file was not written
+  // by encryptState — refuse rather than improvise.
+  if (iv.length !== 12 || tag.length !== 16) {
+    throw new Error('chain file has malformed iv/tag lengths — refusing to decrypt');
+  }
+  const decipher = createDecipheriv('aes-256-gcm', key, iv);
   decipher.setAAD(AAD);
-  decipher.setAuthTag(Buffer.from(fileObj.tag, 'base64'));
+  decipher.setAuthTag(tag);
   const plaintext = Buffer.concat([
     decipher.update(Buffer.from(fileObj.ciphertext, 'base64')),
     decipher.final(), // throws if key wrong or ciphertext tampered
@@ -99,12 +103,26 @@ export function saveState(path, state, key) {
   mkdirSync(dirname(path), { recursive: true });
   const fileObj = encryptState(state, key);
   const tmp = `${path}.tmp-${process.pid}`;
-  writeFileSync(tmp, JSON.stringify(fileObj), { mode: 0o600 });
-  const fd = openSync(tmp, 'r');
+  // 'wx': never write through a pre-existing tmp file/symlink, and
+  // fchmod so the mode is 0600 even under a permissive umask.
+  const fd = openSync(tmp, 'wx', 0o600);
   try {
+    fchmodSync(fd, 0o600);
+    writeFileSync(fd, JSON.stringify(fileObj));
     fsyncSync(fd);
   } finally {
     closeSync(fd);
   }
   renameSync(tmp, path);
+  // Fsync the directory so the rename itself survives a crash.
+  try {
+    const dfd = openSync(dirname(path) || '.', 'r');
+    try {
+      fsyncSync(dfd);
+    } finally {
+      closeSync(dfd);
+    }
+  } catch {
+    /* directory fsync is best-effort on some filesystems */
+  }
 }

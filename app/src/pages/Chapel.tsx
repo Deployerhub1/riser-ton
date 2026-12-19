@@ -22,7 +22,6 @@ const MODES = [
 export function Chapel() {
   const account = useFloor((s) => s.account);
   const owner = useFloor((s) => s.owner);
-  const keeper = useFloor((s) => s.keeper);
   const houseRead = useFloor((s) => s.houseRead);
   const token = useFloor((s) => s.token);
   const vault = useFloor((s) => s.vault);
@@ -38,7 +37,7 @@ export function Chapel() {
   const [titheAmount, setTitheAmount] = useState("100");
   const [busy, setBusy] = useState(false);
   const live = houseRead === "live" && Boolean(token) && Boolean(account);
-  const canClose = live && (sameAddress(account, owner) || sameAddress(account, keeper));
+  const canClose = live && sameAddress(account, owner); // owner only: keeper knows the draw link
   const paid = Number(titheAmount);
   const received = titheReceived(paid);
   const pot = lottery ? formatUnits(BigInt(lottery.potRaw)) : null;
@@ -146,11 +145,11 @@ export function Chapel() {
                 disabled={busy || closed || !lottery || lottery.totalScrolls === "0"}
                 onClick={() => void run(closeLottery)}
               >
-                Close this round and draw (owner / keeper)
+                Close this round and draw (owner)
               </Ghost>
               <p className="mt-2 text-xs text-muted">
-                Closing queues the draw reveal. If the house does not reveal within 10 minutes,
-                the round reopens with every entry and the pot intact.
+                Closing queues the draw reveal. If the house does not reveal by the draw's
+                deadline, the round reopens with every entry and the pot intact.
               </p>
             </div>
           ) : null}

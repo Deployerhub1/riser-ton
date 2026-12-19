@@ -56,6 +56,8 @@ async function main() {
       const body = JSON.stringify(keeper.health);
       res.writeHead(keeper.health.ok ? 200 : 503, {
         'content-type': 'application/json',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
       });
       res.end(body);
     } else {
